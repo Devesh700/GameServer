@@ -31,17 +31,17 @@ export interface VehiclePhysicsConfig {
 
 export const VEHICLE_PHYSICS: Record<GameSlug, VehiclePhysicsConfig> = {
   'car-race': {
-    maxSpeed: 620,
-    reverseMaxSpeed: 160,
-    acceleration: 480,
-    brakeDeceleration: 620,
-    friction: 175,
-    turnRateRad: 2.85,
-    steerRampRate: 6.5,
-    lateralGrip: 10.5,
-    driftLateralGrip: 2.4,
+    maxSpeed: 320,
+    reverseMaxSpeed: 95,
+    acceleration: 210,
+    brakeDeceleration: 340,
+    friction: 95,
+    turnRateRad: 1.85,
+    steerRampRate: 4.0,
+    lateralGrip: 8.5,
+    driftLateralGrip: 2.2,
     offTrackMultiplier: 0.55,
-    boostMultiplier: 1.38,
+    boostMultiplier: 1.24,
     boostDrainPerSec: 35,
     boostRegenPerSec: 12,
     driftTurnMultiplier: 1.45,
@@ -51,17 +51,17 @@ export const VEHICLE_PHYSICS: Record<GameSlug, VehiclePhysicsConfig> = {
     miniTurboBoostMultiplier: 1.25
   },
   'motor-race': {
-    maxSpeed: 700,
-    reverseMaxSpeed: 120,
-    acceleration: 580,
-    brakeDeceleration: 680,
-    friction: 155,
-    turnRateRad: 3.35,
-    steerRampRate: 7.5,
-    lateralGrip: 11.5,
-    driftLateralGrip: 2.8,
+    maxSpeed: 355,
+    reverseMaxSpeed: 80,
+    acceleration: 245,
+    brakeDeceleration: 370,
+    friction: 90,
+    turnRateRad: 2.15,
+    steerRampRate: 4.5,
+    lateralGrip: 9.2,
+    driftLateralGrip: 2.5,
     offTrackMultiplier: 0.48,
-    boostMultiplier: 1.45,
+    boostMultiplier: 1.26,
     boostDrainPerSec: 40,
     boostRegenPerSec: 15,
     driftTurnMultiplier: 1.38,
@@ -73,7 +73,7 @@ export const VEHICLE_PHYSICS: Record<GameSlug, VehiclePhysicsConfig> = {
 };
 
 export function speedToKmh(speed: number, slug: GameSlug): number {
-  const topKmh = slug === 'motor-race' ? 295 : 260;
+  const topKmh = slug === 'motor-race' ? 245 : 220;
   const maxSpeed = VEHICLE_PHYSICS[slug].maxSpeed;
   return Math.round((Math.abs(speed) / maxSpeed) * topKmh);
 }

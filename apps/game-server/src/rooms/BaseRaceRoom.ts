@@ -745,9 +745,11 @@ export abstract class BaseRaceRoom extends Room<RaceState> {
 
     forwardSpeed = Math.max(-phys.reverseMaxSpeed, Math.min(effectiveMaxSpeed, forwardSpeed));
 
-    // Speed-sensitive turn rate (zero turn when stopped, high-speed stability)
-    const speedRatio = Math.min(1, Math.abs(forwardSpeed) / 110);
-    const highSpeedStability = 1 - 0.25 * Math.min(1, Math.abs(forwardSpeed) / phys.maxSpeed);
+    // Speed-sensitive turn rate (zero turn when stopped, ~25% high-speed understeer unless drifting)
+    const speedRatio = Math.min(1, Math.abs(forwardSpeed) / 75);
+    const highSpeedUndersteer = vehicle.isDrifting
+      ? 1
+      : 1 - 0.25 * Math.min(1, Math.abs(forwardSpeed) / phys.maxSpeed);
     const turnDir = forwardSpeed >= -5 ? 1 : -1;
     const turnMult = vehicle.isDrifting ? phys.driftTurnMultiplier : 1;
     vehicle.angle = normalizeAngle(
@@ -756,7 +758,7 @@ export abstract class BaseRaceRoom extends Room<RaceState> {
           phys.turnRateRad *
           turnMult *
           speedRatio *
-          highSpeedStability *
+          highSpeedUndersteer *
           turnDir *
           dt
     );
