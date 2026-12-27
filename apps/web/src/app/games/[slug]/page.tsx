@@ -15,12 +15,14 @@ import {
   Users,
   Trophy,
   Flame,
-  Gauge,
   RotateCcw
 } from 'lucide-react';
 import {
   GAME_CATALOG,
   LAPS_TO_WIN,
+  VEHICLE_PHYSICS,
+  getGear,
+  speedToKmh,
   type GameSlug,
   type MatchResultPayload,
   type RaceFinishedEvent,
@@ -384,71 +386,162 @@ function GameRoomContent() {
           <div className="h-full w-full bg-slate-950" />
         )}
 
-        {/* Low-Frequency Race HUD */}
+        {/* Asphalt-Style Racing HUD */}
         {connectionState === 'connected' && (
-          <div className="pointer-events-none absolute inset-x-0 top-0 z-10 flex items-start justify-between p-3 sm:p-4">
-            <div className="flex items-center gap-2.5 rounded-xl border border-slate-800/80 bg-slate-950/75 px-3.5 py-2 backdrop-blur-md">
-              <div>
-                <p className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-                  Pos
-                </p>
-                <p className="text-lg font-extrabold leading-tight text-white">
-                  {formatOrdinal(hud.position)}
-                  <span className="text-xs font-medium text-slate-400">
-                    /{hud.totalRacers}
-                  </span>
-                </p>
+          <>
+            {/* Top-Left: Angled Position + Lap + Progress Bar */}
+            <div className="pointer-events-none absolute left-3 top-3 z-10 flex flex-col gap-1.5 sm:left-5 sm:top-4">
+              <div className="flex -skew-x-12 items-center gap-3 rounded-xl border border-slate-700/80 bg-slate-950/80 px-4 py-2 shadow-xl backdrop-blur-md">
+                <div className="skew-x-12">
+                  <p className="text-[9px] font-black uppercase tracking-widest text-cyan-400">
+                    Pos
+                  </p>
+                  <p className="text-xl font-black leading-none text-white">
+                    {formatOrdinal(hud.position)}
+                    <span className="ml-0.5 text-xs font-bold text-slate-400">
+                      /{hud.totalRacers}
+                    </span>
+                  </p>
+                </div>
+                <div className="h-8 w-px bg-slate-700/80" />
+                <div className="skew-x-12">
+                  <p className="text-[9px] font-black uppercase tracking-widest text-amber-400">
+                    Lap
+                  </p>
+                  <p className="text-xl font-black leading-none text-white">
+                    {Math.min(hud.lap, hud.totalLaps)}
+                    <span className="ml-0.5 text-xs font-bold text-slate-400">
+                      /{hud.totalLaps}
+                    </span>
+                  </p>
+                </div>
               </div>
-              <div className="h-7 w-px bg-slate-800" />
-              <div>
-                <p className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-                  Lap
-                </p>
-                <p className="text-lg font-extrabold leading-tight text-white">
-                  {Math.min(hud.lap, hud.totalLaps)}
-                  <span className="text-xs font-medium text-slate-400">
-                    /{hud.totalLaps}
-                  </span>
-                </p>
+              <div className="h-1.5 w-44 -skew-x-12 overflow-hidden rounded-full bg-slate-900/90 p-0.5 ring-1 ring-slate-700/70">
+                <div
+                  className="h-full rounded-full bg-gradient-to-r from-cyan-400 via-blue-500 to-fuchsia-500 transition-all duration-200"
+                  style={{
+                    width: `${Math.max(8, Math.min(100, (Math.min(hud.lap, hud.totalLaps) / Math.max(1, hud.totalLaps)) * 100))}%`
+                  }}
+                />
               </div>
             </div>
 
-            <div className="flex items-center gap-3 rounded-xl border border-slate-800/80 bg-slate-950/75 px-3.5 py-2 backdrop-blur-md">
-              <div className="flex items-center gap-1.5">
-                <Gauge className="h-4 w-4 text-blue-400" />
-                <span className="font-mono text-sm font-bold text-white">
-                  {Math.round(hud.speed)}
-                </span>
-                <span className="text-[10px] text-slate-400">km/h</span>
-              </div>
-              <div className="h-5 w-px bg-slate-800" />
-              <div className="flex items-center gap-2">
-                <Flame className="h-4 w-4 text-amber-400" />
-                <div className="h-2 w-20 overflow-hidden rounded-full bg-slate-800">
-                  <div
-                    className="h-full rounded-full bg-gradient-to-r from-amber-500 to-orange-400 transition-all duration-100"
-                    style={{
-                      width: `${Math.max(0, Math.min(100, hud.boostFuel))}%`
-                    }}
-                  />
+            {/* Top-Center: Segmented Asphalt Nitro Bar + Drift Callout */}
+            <div className="pointer-events-none absolute left-1/2 top-3 z-10 flex -translate-x-1/2 flex-col items-center gap-1.5 sm:top-4">
+              <div className="flex items-center gap-2 rounded-xl border border-slate-700/80 bg-slate-950/80 px-3 py-1.5 shadow-xl backdrop-blur-md">
+                <Flame
+                  className={`h-4 w-4 ${
+                    hud.boostFuel >= 95
+                      ? 'animate-pulse text-fuchsia-400'
+                      : 'text-cyan-400'
+                  }`}
+                />
+                <div className="flex gap-1">
+                  {Array.from({ length: 10 }).map((_, idx) => {
+                    const threshold = (idx + 1) * 10;
+                    const active = hud.boostFuel >= threshold - 5;
+                    const shockwave = hud.boostFuel >= 95;
+                    const segColor = !active
+                      ? 'bg-slate-800'
+                      : shockwave
+                        ? 'bg-gradient-to-t from-fuchsia-500 to-amber-300 shadow-[0_0_8px_rgba(232,121,249,0.75)]'
+                        : idx < 4
+                          ? 'bg-cyan-400'
+                          : idx < 8
+                            ? 'bg-blue-500'
+                            : 'bg-fuchsia-500';
+                    return (
+                      <div
+                        key={idx}
+                        className={`h-3 w-2.5 -skew-x-12 rounded-[2px] transition-all duration-100 sm:w-3.5 ${segColor}`}
+                      />
+                    );
+                  })}
                 </div>
+                <span className="ml-1 hidden font-mono text-[11px] font-black text-slate-200 sm:inline">
+                  {Math.round(hud.boostFuel)}%
+                </span>
               </div>
+
               {hud.isDrifting && (
-                <>
-                  <div className="h-5 w-px bg-slate-800" />
-                  <span
-                    className={`rounded-full px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wider ${
-                      (hud.driftCharge ?? 0) >= 45
-                        ? 'bg-amber-500/25 text-amber-300'
-                        : 'bg-cyan-500/20 text-cyan-300'
-                    }`}
-                  >
-                    {(hud.driftCharge ?? 0) >= 45 ? 'Mini-Turbo!' : 'Drifting'}
+                <div
+                  className={`-skew-x-12 rounded-lg border px-3 py-0.5 text-[11px] font-black uppercase tracking-widest shadow-lg backdrop-blur-md ${
+                    (hud.driftCharge ?? 0) >= 45
+                      ? 'border-amber-400/70 bg-amber-500/25 text-amber-300'
+                      : 'border-cyan-400/70 bg-cyan-500/20 text-cyan-300'
+                  }`}
+                >
+                  <span className="inline-block skew-x-12">
+                    {(hud.driftCharge ?? 0) >= 45 ? 'Mini-Turbo Ready!' : 'Drifting'}
                   </span>
-                </>
+                </div>
               )}
             </div>
-          </div>
+
+            {/* Bottom-Right: Angled Digital Speedometer + RPM Arc + Gear */}
+            {(() => {
+              const maxSpd = VEHICLE_PHYSICS[slug].maxSpeed;
+              const kmh = Math.round(speedToKmh(hud.speed, slug));
+              const gear = getGear(hud.speed, maxSpd);
+              const rpmRatio = Math.max(0, Math.min(1, hud.speed / maxSpd));
+              const arcLength = 157;
+              const dashOffset = arcLength * (1 - rpmRatio);
+
+              return (
+                <div className="pointer-events-none absolute bottom-36 right-3 z-10 flex items-center gap-3 md:bottom-5 md:right-6">
+                  <div className="relative flex -skew-x-12 items-center gap-3 rounded-2xl border border-slate-700/80 bg-slate-950/85 px-4 py-2.5 shadow-2xl backdrop-blur-md">
+                    <div className="relative flex h-14 w-24 skew-x-12 flex-col items-center justify-end">
+                      <svg
+                        viewBox="0 0 120 68"
+                        className="absolute inset-0 h-full w-full overflow-visible"
+                      >
+                        <path
+                          d="M 10 60 A 50 50 0 0 1 110 60"
+                          fill="none"
+                          stroke="#1e293b"
+                          strokeWidth="8"
+                          strokeLinecap="round"
+                        />
+                        <path
+                          d="M 10 60 A 50 50 0 0 1 110 60"
+                          fill="none"
+                          stroke="url(#rpmGrad)"
+                          strokeWidth="8"
+                          strokeLinecap="round"
+                          strokeDasharray={arcLength}
+                          strokeDashoffset={dashOffset}
+                        />
+                        <defs>
+                          <linearGradient id="rpmGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+                            <stop offset="0%" stopColor="#22d3ee" />
+                            <stop offset="65%" stopColor="#3b82f6" />
+                            <stop offset="100%" stopColor="#f43f5e" />
+                          </linearGradient>
+                        </defs>
+                      </svg>
+                      <span className="font-mono text-2xl font-black leading-none tracking-tight text-white">
+                        {kmh}
+                      </span>
+                      <span className="text-[9px] font-bold uppercase tracking-widest text-slate-400">
+                        km/h
+                      </span>
+                    </div>
+
+                    <div className="h-10 w-px bg-slate-700/80" />
+
+                    <div className="flex skew-x-12 flex-col items-center">
+                      <span className="text-[9px] font-black uppercase tracking-widest text-slate-400">
+                        Gear
+                      </span>
+                      <span className="font-mono text-2xl font-black leading-none text-cyan-400">
+                        {gear}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
+          </>
         )}
 
         {/* Desktop Keyboard Hint */}
