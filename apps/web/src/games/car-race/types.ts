@@ -16,6 +16,8 @@ export interface CarRaceHudState {
   boostFuel: number;
   phase: RoomPhase;
   countdown: number;
+  isDrifting?: boolean;
+  driftCharge?: number;
 }
 
 export interface CarRaceCallbacks {
@@ -53,4 +55,6 @@ export interface ServerVehicleSnapshot {
   finishTimeMs: number;
   vehicleColor: string;
   lastProcessedSeq: number;
+  isDrifting?: boolean;
+  driftCharge?: number;
 }
