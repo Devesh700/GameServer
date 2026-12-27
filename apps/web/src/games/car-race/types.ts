@@ -9,6 +9,8 @@ import type {
 
 export type TouchInputState = Omit<PlayerInput, 'seq'>;
 
+export type CameraMode = 'chase' | 'hood' | 'bumper' | 'overhead';
+
 export interface CarRaceHudState {
   lap: number;
   totalLaps: number;
@@ -21,6 +23,12 @@ export interface CarRaceHudState {
   countdown: number;
   isDrifting?: boolean;
   driftCharge?: number;
+  cameraMode?: CameraMode;
+}
+
+export interface CarRaceControls {
+  cycleCamera: () => CameraMode;
+  setCameraMode: (mode: CameraMode) => void;
 }
 
 export interface CarRaceCallbacks {
@@ -33,6 +41,8 @@ export interface CarRaceCallbacks {
     lapTimeMs: number;
   }) => void;
   onRaceFinished?: (event: RaceFinishedEvent) => void;
+  onCameraModeChange?: (mode: CameraMode) => void;
+  onReady?: (controls: CarRaceControls) => void;
 }
 
 export interface CarRaceMountOptions {

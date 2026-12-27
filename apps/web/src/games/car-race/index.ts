@@ -3,7 +3,9 @@ import type { CarRaceMountOptions } from './types';
 
 export { CarRaceGame } from './CarRaceGame';
 export type {
+  CameraMode,
   CarRaceCallbacks,
+  CarRaceControls,
   CarRaceHudState,
   CarRaceMountOptions,
   TouchInputState
