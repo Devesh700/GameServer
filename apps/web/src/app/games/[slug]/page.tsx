@@ -47,6 +47,7 @@ interface HudSnapshot {
   position: number;
   totalRacers: number;
   speed: number;
+  gear?: number;
   boostFuel: number;
   phase: RoomPhase;
   countdown: number;
@@ -480,10 +481,13 @@ function GameRoomContent() {
 
             {/* Bottom-Right: Angled Digital Speedometer + RPM Arc + Gear */}
             {(() => {
-              const maxSpd = VEHICLE_PHYSICS[slug].maxSpeed;
-              const kmh = Math.round(speedToKmh(hud.speed, slug));
-              const gear = getGear(hud.speed, maxSpd);
-              const rpmRatio = Math.max(0, Math.min(1, hud.speed / maxSpd));
+              const maxKmh = Math.max(
+                1,
+                speedToKmh(VEHICLE_PHYSICS[slug].maxSpeed, slug)
+              );
+              const kmh = Math.max(0, Math.round(hud.speed));
+              const gear = hud.gear ?? getGear(kmh, maxKmh);
+              const rpmRatio = Math.max(0, Math.min(1, kmh / maxKmh));
               const arcLength = 157;
               const dashOffset = arcLength * (1 - rpmRatio);
 
