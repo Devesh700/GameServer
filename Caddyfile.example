@@ -1,0 +1,13 @@
+# Copy this file to `Caddyfile` and replace `ws.yourdomain.com` with your DNS record
+# pointing to your Hostinger KVM VPS IP. Caddy automatically provisions Let's Encrypt
+# TLS certificates and proxies HTTPS + WSS WebSocket traffic to the game-server container.
+
+ws.yourdomain.com {
+	encode gzip
+
+	reverse_proxy game-server:2567 {
+		health_uri /health
+		health_interval 30s
+		health_timeout 5s
+	}
+}
