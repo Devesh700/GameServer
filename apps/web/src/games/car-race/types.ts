@@ -1,5 +1,7 @@
 import type { Room } from 'colyseus.js';
 import type {
+  GameMode,
+  MapId,
   PlayerInput,
   RaceFinishedEvent,
   RoomPhase
@@ -38,6 +40,8 @@ export interface CarRaceMountOptions {
   room: Room;
   touchInputRef?: { current: TouchInputState };
   callbacks?: CarRaceCallbacks;
+  mapId?: MapId;
+  mode?: GameMode;
 }
 
 export interface ServerVehicleSnapshot {

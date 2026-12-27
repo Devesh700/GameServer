@@ -23,8 +23,8 @@ function getShadowTexture(): THREE.CanvasTexture {
   const ctx = canvas.getContext('2d');
   if (ctx) {
     const grad = ctx.createRadialGradient(64, 64, 12, 64, 64, 60);
-    grad.addColorStop(0, 'rgba(0, 0, 0, 0.58)');
-    grad.addColorStop(0.6, 'rgba(0, 0, 0, 0.25)');
+    grad.addColorStop(0, 'rgba(0, 0, 0, 0.5)');
+    grad.addColorStop(0.6, 'rgba(0, 0, 0, 0.2)');
     grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, 128, 128);
@@ -73,7 +73,7 @@ function parseColor(hex: string): number {
 }
 
 /**
- * Builds a real-world metallic sports car oriented along +X (with +Y up).
+ * Builds a sculpted multi-part sports car oriented along +X (with +Y up).
  */
 export function createCarMesh3D(
   displayName: string,
@@ -86,38 +86,52 @@ export function createCarMesh3D(
 
   const bodyColor = parseColor(vehicleColor);
 
-  // Metallic automotive clearcoat paint
+  // Metallic automotive clearcoat paint (reflects scene.environment cubemap)
   const bodyMat = new THREE.MeshStandardMaterial({
     color: bodyColor,
-    metalness: 0.78,
-    roughness: 0.2
+    metalness: 0.82,
+    roughness: 0.18,
+    envMapIntensity: 1.25
   });
   // Dark smoked glass cabin
   const cabinMat = new THREE.MeshStandardMaterial({
-    color: 0x0b0f17,
-    metalness: 0.9,
-    roughness: 0.1
+    color: 0x0a0e14,
+    metalness: 0.92,
+    roughness: 0.08,
+    envMapIntensity: 1.35
   });
+  // Carbon / matte aero trim
   const trimMat = new THREE.MeshStandardMaterial({
-    color: 0x1a1d22,
-    metalness: 0.45,
+    color: 0x181b20,
+    metalness: 0.4,
     roughness: 0.5
   });
   const stripeMat = new THREE.MeshStandardMaterial({
     color: 0xe2e8f0,
-    metalness: 0.3,
-    roughness: 0.35
+    metalness: 0.35,
+    roughness: 0.3
   });
   // Matte rubber tires
   const wheelMat = new THREE.MeshStandardMaterial({
-    color: 0x161719,
-    roughness: 0.9,
-    metalness: 0.05
+    color: 0x151618,
+    roughness: 0.92,
+    metalness: 0.04
   });
-  // Alloy rims
+  // Chrome/Alloy multi-spoke rims
   const rimMat = new THREE.MeshStandardMaterial({
-    color: 0xb0b7c0,
-    metalness: 0.85,
+    color: 0xcbd5e1,
+    metalness: 0.9,
+    roughness: 0.16,
+    envMapIntensity: 1.3
+  });
+  const caliperMat = new THREE.MeshStandardMaterial({
+    color: 0xdc2626,
+    metalness: 0.5,
+    roughness: 0.35
+  });
+  const exhaustMat = new THREE.MeshStandardMaterial({
+    color: 0x94a3b8,
+    metalness: 0.88,
     roughness: 0.22
   });
   const headlightMat = new THREE.MeshStandardMaterial({
@@ -153,97 +167,163 @@ export function createCarMesh3D(
   shadowMesh.position.set(0, 0.12, 0);
   bodyPivot.add(shadowMesh);
 
-  // Lower wedge chassis
+  // Main Sculpted Chassis
   const lowerBody = new THREE.Mesh(
-    new THREE.BoxGeometry(38, 6.2, 20),
+    new THREE.BoxGeometry(38, 5.6, 19.6),
     bodyMat
   );
-  lowerBody.position.set(0, 5.4, 0);
+  lowerBody.position.set(0, 5.2, 0);
+  lowerBody.castShadow = true;
   bodyPivot.add(lowerBody);
 
-  // Sloped front hood
-  const frontNose = new THREE.Mesh(
-    new THREE.BoxGeometry(12, 3.8, 18.4),
-    bodyMat
-  );
-  frontNose.position.set(16, 4.4, 0);
-  frontNose.rotation.z = -0.18;
-  bodyPivot.add(frontNose);
-
-  // Subtle racing stripe
-  const stripe = new THREE.Mesh(
-    new THREE.BoxGeometry(35, 0.4, 3.6),
-    stripeMat
-  );
-  stripe.position.set(0, 8.65, 0);
-  bodyPivot.add(stripe);
-
-  // Smoked glass cabin
-  const cabin = new THREE.Mesh(
-    new THREE.BoxGeometry(17, 5.2, 14.5),
-    cabinMat
-  );
-  cabin.position.set(-2, 10.6, 0);
-  bodyPivot.add(cabin);
-
-  // Carbon rear wing + twin struts
-  const wing = new THREE.Mesh(
-    new THREE.BoxGeometry(4.8, 1.2, 20.5),
+  // Low Front Splitter
+  const splitter = new THREE.Mesh(
+    new THREE.BoxGeometry(6, 1.1, 20.6),
     trimMat
   );
-  wing.position.set(-18, 12, 0);
+  splitter.position.set(19.5, 2.5, 0);
+  splitter.castShadow = true;
+  bodyPivot.add(splitter);
+
+  // Sloped Hood
+  const hood = new THREE.Mesh(
+    new THREE.BoxGeometry(13, 3.2, 18.2),
+    bodyMat
+  );
+  hood.position.set(14.5, 4.9, 0);
+  hood.rotation.z = -0.17;
+  hood.castShadow = true;
+  bodyPivot.add(hood);
+
+  // Side Skirts
+  for (const zSign of [-1, 1]) {
+    const skirt = new THREE.Mesh(
+      new THREE.BoxGeometry(20, 1.4, 1.2),
+      trimMat
+    );
+    skirt.position.set(0, 2.6, zSign * 10.2);
+    bodyPivot.add(skirt);
+
+    // Flared Front & Rear Fenders / Wheel Arches
+    for (const xPos of [-12, 12]) {
+      const arch = new THREE.Mesh(
+        new THREE.BoxGeometry(9.5, 3.2, 1.8),
+        bodyMat
+      );
+      arch.position.set(xPos, 5.4, zSign * 10.1);
+      arch.castShadow = true;
+      bodyPivot.add(arch);
+    }
+
+    // Side Mirrors
+    const mirror = new THREE.Mesh(
+      new THREE.BoxGeometry(2.4, 1.4, 2.2),
+      bodyMat
+    );
+    mirror.position.set(5.5, 8.6, zSign * 10.2);
+    bodyPivot.add(mirror);
+  }
+
+  // Subtle Racing Stripe
+  const stripe = new THREE.Mesh(
+    new THREE.BoxGeometry(34, 0.35, 3.4),
+    stripeMat
+  );
+  stripe.position.set(0, 8.15, 0);
+  bodyPivot.add(stripe);
+
+  // Smoked Glass Cabin + Sloped Windshield
+  const cabin = new THREE.Mesh(
+    new THREE.BoxGeometry(16, 4.8, 14.4),
+    cabinMat
+  );
+  cabin.position.set(-2, 10.2, 0);
+  cabin.castShadow = true;
+  bodyPivot.add(cabin);
+
+  // Rear Diffuser & Dual Chrome Exhaust Pipes
+  const diffuser = new THREE.Mesh(
+    new THREE.BoxGeometry(3.2, 2.2, 17.5),
+    trimMat
+  );
+  diffuser.position.set(-19.2, 2.9, 0);
+  bodyPivot.add(diffuser);
+
+  const exhaustGeo = new THREE.CylinderGeometry(1.1, 1.1, 3.5, 10);
+  for (const zOffset of [-4.5, 4.5]) {
+    const pipe = new THREE.Mesh(exhaustGeo, exhaustMat);
+    pipe.rotation.z = Math.PI / 2;
+    pipe.position.set(-20.4, 3.0, zOffset);
+    bodyPivot.add(pipe);
+  }
+
+  // Carbon Rear Wing + Twin Struts
+  const wing = new THREE.Mesh(
+    new THREE.BoxGeometry(4.8, 1.1, 20.6),
+    trimMat
+  );
+  wing.position.set(-18.2, 11.8, 0);
+  wing.castShadow = true;
   bodyPivot.add(wing);
 
   for (const zOffset of [-6, 6]) {
     const strut = new THREE.Mesh(
-      new THREE.BoxGeometry(1.8, 3.8, 1.2),
+      new THREE.BoxGeometry(1.8, 3.8, 1.1),
       trimMat
     );
-    strut.position.set(-17.5, 9.8, zOffset);
+    strut.position.set(-17.6, 9.6, zOffset);
     bodyPivot.add(strut);
   }
 
-  // Realistic Headlights & Taillights (no cartoon neon orbs)
+  // Realistic Headlights & Taillights
   for (const zOffset of [-6.5, 6.5]) {
     const hl = new THREE.Mesh(
-      new THREE.BoxGeometry(1.2, 1.8, 3.6),
+      new THREE.BoxGeometry(1.2, 1.7, 3.6),
       headlightMat
     );
-    hl.position.set(19.4, 5.4, zOffset);
+    hl.position.set(19.6, 5.1, zOffset);
     bodyPivot.add(hl);
 
     const tl = new THREE.Mesh(
-      new THREE.BoxGeometry(1.2, 1.8, 4.0),
+      new THREE.BoxGeometry(1.2, 1.7, 4.0),
       taillightMat
     );
-    tl.position.set(-19.1, 6.0, zOffset);
+    tl.position.set(-19.3, 5.8, zOffset);
     bodyPivot.add(tl);
   }
 
-  // Dual Exhaust Flames (visible only during boost/mini-turbo)
+  // Dual Exhaust Flames
   const exhaustFlames: THREE.Mesh[] = [];
   for (const zOffset of [-4.5, 4.5]) {
     const flame = new THREE.Mesh(
-      new THREE.ConeGeometry(1.8, 11, 8),
+      new THREE.ConeGeometry(1.7, 11, 8),
       flameMat
     );
     flame.rotation.z = Math.PI / 2;
-    flame.position.set(-25, 4.4, zOffset);
+    flame.position.set(-26.5, 3.0, zOffset);
     flame.visible = false;
     bodyPivot.add(flame);
     exhaustFlames.push(flame);
   }
 
-  // 4 Spinning Wheels with Alloy Rims
+  // 4 Spinning Wheels with Multi-Spoke Alloy Rims & Brake Calipers
   const wheels: THREE.Mesh[] = [];
-  const wheelGeo = new THREE.CylinderGeometry(4.2, 4.2, 3.4, 16);
-  const rimGeo = new THREE.CylinderGeometry(2.3, 2.3, 3.6, 10);
+  const wheelGeo = new THREE.CylinderGeometry(4.2, 4.2, 3.4, 18);
+  const rimGeo = new THREE.CylinderGeometry(2.5, 2.5, 3.55, 12);
+  const spokeGeo = new THREE.BoxGeometry(4.6, 3.65, 0.55);
+  const caliperGeo = new THREE.BoxGeometry(2.0, 2.2, 1.2);
 
   const makeWheel = () => {
     const w = new THREE.Mesh(wheelGeo, wheelMat);
     w.rotation.x = Math.PI / 2;
+    w.castShadow = true;
     const r = new THREE.Mesh(rimGeo, rimMat);
     w.add(r);
+    for (let s = 0; s < 3; s++) {
+      const spoke = new THREE.Mesh(spokeGeo, rimMat);
+      spoke.rotation.y = (s * Math.PI) / 3;
+      w.add(spoke);
+    }
     wheels.push(w);
     return w;
   };
@@ -251,11 +331,17 @@ export function createCarMesh3D(
   const frontLeftPivot = new THREE.Group();
   frontLeftPivot.position.set(12, 4.2, -10.5);
   frontLeftPivot.add(makeWheel());
+  const flCal = new THREE.Mesh(caliperGeo, caliperMat);
+  flCal.position.set(-1.2, 0.5, 0);
+  frontLeftPivot.add(flCal);
   bodyPivot.add(frontLeftPivot);
 
   const frontRightPivot = new THREE.Group();
   frontRightPivot.position.set(12, 4.2, 10.5);
   frontRightPivot.add(makeWheel());
+  const frCal = new THREE.Mesh(caliperGeo, caliperMat);
+  frCal.position.set(-1.2, 0.5, 0);
+  frontRightPivot.add(frCal);
   bodyPivot.add(frontRightPivot);
 
   const rearLeft = makeWheel();

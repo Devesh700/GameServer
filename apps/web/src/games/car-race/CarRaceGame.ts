@@ -2,18 +2,26 @@ import * as THREE from 'three';
 import type { Room } from 'colyseus.js';
 import {
   getGear,
+  getTrackConfig,
   LAPS_TO_WIN,
   speedToKmh,
-  TRACKS,
   VEHICLE_PHYSICS,
+  type GameMode,
+  type MapId,
   type PlayerInput,
   type RaceFinishedEvent,
   type RoomPhase,
+  type TrackConfig,
   type Vec2
 } from '@gamehub/shared';
 import { createCarMesh3D, type CarMesh3D } from './carMesh3d';
 import { ParticleSystem3D } from './particles3d';
-import { buildTrack3D, type BoostPadVisual, type Track3DAssets } from './track3d';
+import {
+  buildTrack3D,
+  type BoostPadVisual,
+  type MapAtmosphere,
+  type Track3DAssets
+} from './track3d';
 import type {
   CarRaceCallbacks,
   CarRaceHudState,
@@ -87,22 +95,21 @@ function pointToSegmentDistSq(p: Vec2, a: Vec2, b: Vec2): number {
   return distX * distX + distY * distY;
 }
 
-function createSkyDome(): THREE.Mesh {
+function createSkyDome(atmosphere: MapAtmosphere): THREE.Mesh {
   const canvas = document.createElement('canvas');
   canvas.width = 16;
   canvas.height = 128;
   const ctx = canvas.getContext('2d');
   if (ctx) {
     const grad = ctx.createLinearGradient(0, 0, 0, 128);
-    grad.addColorStop(0, '#6c8eb5');
-    grad.addColorStop(0.5, '#9cb2c9');
-    grad.addColorStop(0.72, '#b6c4d1');
-    grad.addColorStop(1, '#a8bac9');
+    grad.addColorStop(0, atmosphere.skyTop);
+    grad.addColorStop(0.55, atmosphere.skyHorizon);
+    grad.addColorStop(1, atmosphere.skyHorizon);
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, 16, 128);
   }
   const tex = new THREE.CanvasTexture(canvas);
-  const geo = new THREE.SphereGeometry(2800, 24, 14);
+  const geo = new THREE.SphereGeometry(3400, 24, 14);
   const mat = new THREE.MeshBasicMaterial({
     map: tex,
     side: THREE.BackSide,
@@ -110,6 +117,42 @@ function createSkyDome(): THREE.Mesh {
     depthWrite: false
   });
   return new THREE.Mesh(geo, mat);
+}
+
+function generateEnvironmentMap(
+  renderer: THREE.WebGLRenderer,
+  atmosphere: MapAtmosphere
+): THREE.WebGLRenderTarget {
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  const envScene = new THREE.Scene();
+
+  const envSky = createSkyDome(atmosphere);
+  envScene.add(envSky);
+
+  const sunDisc = new THREE.Mesh(
+    new THREE.SphereGeometry(180, 12, 12),
+    new THREE.MeshBasicMaterial({ color: atmosphere.sunColor })
+  );
+  sunDisc.position.set(1200, 1400, -900);
+  envScene.add(sunDisc);
+
+  const envGround = new THREE.Mesh(
+    new THREE.PlaneGeometry(5000, 5000),
+    new THREE.MeshBasicMaterial({ color: atmosphere.hemiGround })
+  );
+  envGround.rotation.x = -Math.PI / 2;
+  envGround.position.y = -20;
+  envScene.add(envGround);
+
+  const envRT = pmrem.fromScene(envScene, 0.04);
+  pmrem.dispose();
+  envSky.geometry.dispose();
+  (envSky.material as THREE.Material).dispose();
+  sunDisc.geometry.dispose();
+  (sunDisc.material as THREE.Material).dispose();
+  envGround.geometry.dispose();
+  (envGround.material as THREE.Material).dispose();
+  return envRT;
 }
 
 function createSpeedLines(camera: THREE.PerspectiveCamera): {
@@ -145,7 +188,9 @@ function createSpeedLines(camera: THREE.PerspectiveCamera): {
 }
 
 export class CarRaceGame {
-  private readonly track = TRACKS['car-race'];
+  private readonly track: TrackConfig;
+  private readonly mapId: MapId;
+  private readonly mode: GameMode;
   private readonly physicsCfg = VEHICLE_PHYSICS['car-race'];
 
   private readonly container: HTMLElement;
@@ -156,6 +201,8 @@ export class CarRaceGame {
   private readonly scene: THREE.Scene;
   private readonly camera: THREE.PerspectiveCamera;
   private readonly renderer: THREE.WebGLRenderer;
+  private readonly envRT: THREE.WebGLRenderTarget;
+  private readonly sunLight: THREE.DirectionalLight;
   private readonly skyDome: THREE.Mesh;
   private readonly trackAssets: Track3DAssets;
   private readonly particles: ParticleSystem3D;
@@ -188,6 +235,7 @@ export class CarRaceGame {
 
   private phase: RoomPhase = 'waiting';
   private countdown = 0;
+  private totalLaps = LAPS_TO_WIN;
 
   private inputSeq = 0;
   private lastSentInputAt = 0;
@@ -214,15 +262,50 @@ export class CarRaceGame {
     this.touchInputRef = options.touchInputRef;
     this.callbacks = options.callbacks;
 
+    const stateObj = (this.room.state ?? {}) as Record<string, unknown>;
+    this.mapId =
+      options.mapId ??
+      (stateObj.mapId as MapId | undefined) ??
+      'coastal-highway';
+    this.mode =
+      options.mode ?? (stateObj.mode as GameMode | undefined) ?? 'circuit';
+    this.totalLaps =
+      typeof stateObj.totalLaps === 'number'
+        ? stateObj.totalLaps
+        : this.mode === 'sprint'
+          ? 1
+          : LAPS_TO_WIN;
+    this.track = getTrackConfig(this.mapId, 'car-race');
+
     const width = this.container.clientWidth || 1280;
     const height = this.container.clientHeight || 720;
 
-    // Scene & Late-Afternoon Daylight Horizon Fog
-    this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0xa8bac9);
-    this.scene.fog = new THREE.Fog(0xa8bac9, 650, 2400);
+    // WebGL Renderer with ACES Filmic Tone Mapping & PCF Soft Shadows
+    this.renderer = new THREE.WebGLRenderer({
+      antialias: true,
+      powerPreference: 'high-performance'
+    });
+    this.renderer.setSize(width, height);
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.05;
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.container.appendChild(this.renderer.domElement);
 
-    this.skyDome = createSkyDome();
+    // Build 3D Track & Atmosphere
+    this.trackAssets = buildTrack3D(this.track, this.mapId);
+    const atm = this.trackAssets.atmosphere;
+
+    this.scene = new THREE.Scene();
+    this.scene.background = new THREE.Color(atm.fogColor);
+    this.scene.fog = new THREE.Fog(atm.fogColor, 700, 2600);
+
+    // Environment Reflections (PMREMGenerator)
+    this.envRT = generateEnvironmentMap(this.renderer, atm);
+    this.scene.environment = this.envRT.texture;
+
+    this.skyDome = createSkyDome(atm);
     this.skyDome.position.set(
       this.track.worldWidth / 2,
       0,
@@ -231,7 +314,7 @@ export class CarRaceGame {
     this.scene.add(this.skyDome);
 
     // Chase Camera + Speed Lines
-    this.camera = new THREE.PerspectiveCamera(60, width / height, 1, 4500);
+    this.camera = new THREE.PerspectiveCamera(60, width / height, 1, 4800);
     const spawn = this.track.spawnPoints[0];
     this.camera.position.set(spawn.x - 105, 50, spawn.y);
     this.camera.lookAt(spawn.x + 60, 8, spawn.y);
@@ -241,31 +324,25 @@ export class CarRaceGame {
     this.speedLines = sl.lines;
     this.speedLinesMat = sl.material;
 
-    // WebGL Renderer with ACES Filmic Tone Mapping
-    this.renderer = new THREE.WebGLRenderer({
-      antialias: true,
-      powerPreference: 'high-performance'
-    });
-    this.renderer.setSize(width, height);
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.05;
-    this.container.appendChild(this.renderer.domElement);
-
-    // Natural Late-Afternoon / Overcast Daylight Lighting
-    const hemi = new THREE.HemisphereLight(0x9db8d4, 0x3d3a35, 0.95);
+    // Natural Daylight + Shadow-Casting Sun
+    const hemi = new THREE.HemisphereLight(atm.hemiSky, atm.hemiGround, 0.9);
     this.scene.add(hemi);
 
-    const sun = new THREE.DirectionalLight(0xfff4e0, 1.75);
-    sun.position.set(
-      this.track.worldWidth * 0.72,
-      780,
-      this.track.worldHeight * 0.25
-    );
-    this.scene.add(sun);
+    this.sunLight = new THREE.DirectionalLight(atm.sunColor, atm.sunIntensity);
+    this.sunLight.position.set(spawn.x + 240, 380, spawn.y - 160);
+    this.sunLight.target.position.set(spawn.x, 0, spawn.y);
+    this.sunLight.castShadow = true;
+    this.sunLight.shadow.mapSize.set(1024, 1024);
+    this.sunLight.shadow.camera.near = 50;
+    this.sunLight.shadow.camera.far = 1200;
+    this.sunLight.shadow.camera.left = -260;
+    this.sunLight.shadow.camera.right = 260;
+    this.sunLight.shadow.camera.top = 260;
+    this.sunLight.shadow.camera.bottom = -260;
+    this.sunLight.shadow.bias = -0.0005;
+    this.scene.add(this.sunLight);
+    this.scene.add(this.sunLight.target);
 
-    // Build 3D Track & Particles
-    this.trackAssets = buildTrack3D(this.track);
     this.scene.add(this.trackAssets.group);
     this.boostPads = this.trackAssets.boostPads;
 
@@ -373,6 +450,9 @@ export class CarRaceGame {
 
     if (typeof state.countdown === 'number') {
       this.countdown = state.countdown;
+    }
+    if (typeof state.totalLaps === 'number' && state.totalLaps > 0) {
+      this.totalLaps = state.totalLaps;
     }
 
     const vehiclesMap = state.vehicles as
@@ -989,9 +1069,22 @@ export class CarRaceGame {
     }
   }
 
-  private updateCamera(dt: number): void {
+  private updateCameraAndShadows(dt: number): void {
     const localVisual = this.visuals.get(this.room.sessionId);
     if (!localVisual) return;
+
+    // Follow player car with directional sun shadow frustum
+    this.sunLight.position.set(
+      localVisual.renderX + 240,
+      380,
+      localVisual.renderZ - 160
+    );
+    this.sunLight.target.position.set(
+      localVisual.renderX,
+      0,
+      localVisual.renderZ
+    );
+    this.sunLight.target.updateMatrixWorld();
 
     const fx = Math.cos(localVisual.renderAngle);
     const fz = Math.sin(localVisual.renderAngle);
@@ -1113,7 +1206,7 @@ export class CarRaceGame {
 
     const hud: CarRaceHudState = {
       lap: local?.lap ?? 1,
-      totalLaps: LAPS_TO_WIN,
+      totalLaps: this.totalLaps,
       position: this.computeLocalPosition(),
       totalRacers: Math.max(1, this.serverVehicles.size),
       speed: speedToKmh(speedPx, 'car-race'),
@@ -1125,7 +1218,7 @@ export class CarRaceGame {
       driftCharge
     };
 
-    const sig = `${hud.lap}|${hud.position}|${hud.totalRacers}|${hud.speed}|${hud.gear}|${hud.boostFuel}|${hud.phase}|${hud.countdown}|${hud.isDrifting ? 1 : 0}|${hud.driftCharge}`;
+    const sig = `${hud.lap}|${hud.totalLaps}|${hud.position}|${hud.totalRacers}|${hud.speed}|${hud.gear}|${hud.boostFuel}|${hud.phase}|${hud.countdown}|${hud.isDrifting ? 1 : 0}|${hud.driftCharge}`;
     if (!force && sig === this.lastHudSignature) {
       return;
     }
@@ -1162,7 +1255,7 @@ export class CarRaceGame {
 
     this.updateVisuals(input, dt);
     this.particles.update(dt);
-    this.updateCamera(dt);
+    this.updateCameraAndShadows(dt);
     this.emitHud(false, now);
 
     this.renderer.render(this.scene, this.camera);
@@ -1195,6 +1288,7 @@ export class CarRaceGame {
 
     this.particles.dispose();
     this.trackAssets.dispose();
+    this.envRT.dispose();
     this.skyDome.geometry.dispose();
     (this.skyDome.material as THREE.Material).dispose();
     this.speedLines.geometry.dispose();
