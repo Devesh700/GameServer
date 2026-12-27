@@ -30,12 +30,17 @@ interface RacerRuntime {
   angle: number;
   speed: number;
   lean: number;
+  slipAngle: number;
   boostFuel: number;
   isBoosting: boolean;
+  isDrifting: boolean;
+  driftCharge: number;
   targetX: number;
   targetY: number;
   targetAngle: number;
   targetSpeed: number;
+  targetDrifting: boolean;
+  targetDriftCharge: number;
   lap: number;
   checkpointIndex: number;
   finished: boolean;
@@ -129,7 +134,10 @@ export class MotorRaceEngine {
   private lastObstacleHitAt = 0;
   private lastBumpAt = 0;
   private boostPadFlashUntil = 0;
+  private miniTurboUntil = 0;
   private nitroSpawnAccum = 0;
+  private driftFxAccum = 0;
+  private streakAccum = 0;
   private cameraShake = 0;
   private camPos = new THREE.Vector3(600, 30, 260);
   private camLook = new THREE.Vector3(660, 6, 260);
@@ -145,7 +153,7 @@ export class MotorRaceEngine {
 
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0x090d18);
-    this.scene.fog = new THREE.FogExp2(0x090d18, 0.00085);
+    this.scene.fog = new THREE.FogExp2(0x090d18, 0.00082);
 
     this.camera = new THREE.PerspectiveCamera(62, width / height, 1, 2600);
 
@@ -157,18 +165,18 @@ export class MotorRaceEngine {
     this.renderer.setSize(width, height);
     this.container.appendChild(this.renderer.domElement);
 
-    // Lighting (sunset/night asphalt ambiance)
+    // Sunset / night asphalt lighting
     const hemi = new THREE.HemisphereLight(0x93c5fd, 0x1e293b, 1.15);
     this.scene.add(hemi);
 
-    const dirLight = new THREE.DirectionalLight(0xfdba74, 1.35);
+    const dirLight = new THREE.DirectionalLight(0xfdba74, 1.45);
     dirLight.position.set(800, 520, 350);
     this.scene.add(dirLight);
 
     this.track3d = buildMotorTrack3D();
     this.scene.add(this.track3d.group);
 
-    this.particles = new ParticleSystem3D(150);
+    this.particles = new ParticleSystem3D(200, 150, 30);
     this.scene.add(this.particles.group);
 
     this.resizeObserver = new ResizeObserver(() => this.handleResize());
@@ -277,12 +285,17 @@ export class MotorRaceEngine {
           angle: snap.angle,
           speed: snap.speed,
           lean: 0,
+          slipAngle: 0,
           boostFuel: snap.boostFuel ?? 100,
           isBoosting: false,
+          isDrifting: Boolean(snap.isDrifting),
+          driftCharge: Number(snap.driftCharge ?? 0),
           targetX: snap.x,
           targetY: snap.y,
           targetAngle: snap.angle,
           targetSpeed: snap.speed,
+          targetDrifting: Boolean(snap.isDrifting),
+          targetDriftCharge: Number(snap.driftCharge ?? 0),
           lap: snap.lap ?? 1,
           checkpointIndex: snap.checkpointIndex ?? 0,
           finished: Boolean(snap.finished),
@@ -295,6 +308,8 @@ export class MotorRaceEngine {
       racer.targetY = Number(snap.y ?? racer.targetY);
       racer.targetAngle = Number(snap.angle ?? racer.targetAngle);
       racer.targetSpeed = Number(snap.speed ?? racer.targetSpeed);
+      racer.targetDrifting = Boolean(snap.isDrifting);
+      racer.targetDriftCharge = Number(snap.driftCharge ?? 0);
       racer.lap = Number(snap.lap ?? racer.lap);
       racer.checkpointIndex = Number(snap.checkpointIndex ?? racer.checkpointIndex);
       racer.boostFuel = Number(snap.boostFuel ?? racer.boostFuel);
@@ -307,6 +322,8 @@ export class MotorRaceEngine {
           racer.y = racer.targetY;
           racer.angle = racer.targetAngle;
           racer.speed = racer.targetSpeed;
+          racer.isDrifting = racer.targetDrifting;
+          racer.driftCharge = racer.targetDriftCharge;
         } else {
           const err = Math.hypot(racer.targetX - racer.x, racer.targetY - racer.y);
           if (err > 85) {
@@ -344,6 +361,8 @@ export class MotorRaceEngine {
     const keyRight =
       this.pressedKeys.has('ArrowRight') || this.pressedKeys.has('KeyD');
     const keyBoost = this.pressedKeys.has('Space');
+    const keyDrift =
+      this.pressedKeys.has('ShiftLeft') || this.pressedKeys.has('ShiftRight');
 
     let steer: -1 | 0 | 1 = 0;
     if (keyLeft && !keyRight) steer = -1;
@@ -354,7 +373,8 @@ export class MotorRaceEngine {
       throttle: keyThrottle || Boolean(touch?.throttle),
       brake: keyBrake || Boolean(touch?.brake),
       steer,
-      boost: keyBoost || Boolean(touch?.boost)
+      boost: keyBoost || Boolean(touch?.boost),
+      drift: keyDrift || Boolean(touch?.drift)
     };
   }
 
@@ -362,7 +382,7 @@ export class MotorRaceEngine {
     time: number,
     input: Omit<PlayerInput, 'seq'>
   ): void {
-    const signature = `${input.throttle ? 1 : 0}${input.brake ? 1 : 0}${input.steer}${input.boost ? 1 : 0}`;
+    const signature = `${input.throttle ? 1 : 0}${input.brake ? 1 : 0}${input.steer}${input.boost ? 1 : 0}${input.drift ? 1 : 0}`;
     const changed = signature !== this.lastSentSignature;
     const elapsed = time - this.lastInputSentAt;
 
@@ -392,7 +412,7 @@ export class MotorRaceEngine {
     this.track3d.update(now / 1000);
     this.updateRacers(dt, now, input);
     this.particles.update(dt);
-    this.updateChaseCamera(dt);
+    this.updateChaseCamera(dt, now);
     this.emitHudIfNeeded(now);
 
     this.renderer.render(this.scene, this.camera);
@@ -408,6 +428,10 @@ export class MotorRaceEngine {
     const canSpawnTrail = this.nitroSpawnAccum >= 0.025;
     if (canSpawnTrail) this.nitroSpawnAccum = 0;
 
+    this.driftFxAccum += dt;
+    const canSpawnDriftFx = this.driftFxAccum >= 0.035;
+    if (canSpawnDriftFx) this.driftFxAccum = 0;
+
     for (const racer of this.racers.values()) {
       let targetLean = 0;
       let isBraking = false;
@@ -415,39 +439,58 @@ export class MotorRaceEngine {
       if (racer.isLocal && this.phase === 'racing' && !racer.finished) {
         this.stepLocalPrediction(racer, localInput, dt, now);
         targetLean = Math.abs(racer.speed) > 40 ? localInput.steer : 0;
-        isBraking = localInput.brake;
+        isBraking = localInput.brake && !racer.isDrifting;
         racer.isBoosting =
           (localInput.boost && localInput.throttle && racer.boostFuel > 0) ||
-          now < this.boostPadFlashUntil;
+          now < this.boostPadFlashUntil ||
+          now < this.miniTurboUntil;
       } else {
         const prevAngle = racer.angle;
         racer.x = lerp(racer.x, racer.targetX, Math.min(1, dt * 14));
         racer.y = lerp(racer.y, racer.targetY, Math.min(1, dt * 14));
         racer.angle = lerpAngle(racer.angle, racer.targetAngle, Math.min(1, dt * 14));
         racer.speed = lerp(racer.speed, racer.targetSpeed, Math.min(1, dt * 12));
+        racer.isDrifting = racer.targetDrifting;
+        racer.driftCharge = racer.targetDriftCharge;
 
         const angularDelta = normalizeAngle(racer.targetAngle - prevAngle);
         targetLean = clamp(angularDelta * 10, -1, 1);
         racer.isBoosting = racer.speed > PHYSICS.maxSpeed * 1.05;
       }
 
-      // Dynamic motorcycle lean into turns
+      // Deep knee-down lean when drifting + rear-wheel power-slide slip angle
+      const maxLeanRad = racer.isDrifting ? 0.66 : 0.48;
       racer.lean = lerp(racer.lean, targetLean, Math.min(1, dt * 11));
+      const targetSlip = racer.isDrifting ? -racer.lean * 0.28 : 0;
+      racer.slipAngle = lerp(racer.slipAngle, targetSlip, Math.min(1, dt * 10));
+
       racer.visual.root.position.set(racer.x, 0, racer.y);
       racer.visual.root.rotation.y = -racer.angle;
-      racer.visual.leanGroup.rotation.x = racer.lean * 0.48;
+      racer.visual.slipGroup.rotation.y = racer.slipAngle;
+      racer.visual.leanGroup.rotation.x = racer.lean * maxLeanRad;
 
       // Spin wheels proportional to speed
       const wheelSpin = (racer.speed * dt) / 3.2;
       racer.visual.frontWheel.rotation.z -= wheelSpin;
       racer.visual.rearWheel.rotation.z -= wheelSpin;
 
-      // Brake tail light intensity
-      racer.visual.tailLightMat.emissiveIntensity = isBraking ? 2.4 : 0.8;
+      // Brake taillight + additive halo
+      racer.visual.tailLightMat.emissiveIntensity = isBraking ? 2.6 : 0.85;
+      racer.visual.tailHaloMat.opacity = isBraking ? 0.85 : 0.35;
 
-      // Nitro exhaust flames + particle trail
+      // Drift FX: fading rear-tire skid marks, tire smoke & peg/exhaust sparks
+      if (racer.isDrifting && canSpawnDriftFx) {
+        const rearX = racer.x - Math.cos(racer.angle) * 8;
+        const rearZ = racer.y - Math.sin(racer.angle) * 8;
+        this.particles.spawnSkidMark(rearX, rearZ, racer.angle - racer.slipAngle);
+        this.particles.spawnDriftSmoke(rearX, rearZ);
+        this.particles.spawnDriftSparks(rearX, rearZ, racer.angle, racer.driftCharge);
+      }
+
+      // Nitro exhaust flames + additive halo + particle trail
       racer.visual.flameLeft.visible = racer.isBoosting;
       racer.visual.flameRight.visible = racer.isBoosting;
+      racer.visual.exhaustHalo.visible = racer.isBoosting;
       if (racer.isBoosting) {
         const flicker = 0.85 + Math.random() * 0.55;
         racer.visual.flameLeft.scale.set(flicker, 1, 1);
@@ -470,17 +513,51 @@ export class MotorRaceEngine {
     const onTrack = isPointOnTrack(racer.x, racer.y);
     const surfaceMult = onTrack ? 1 : PHYSICS.offTrackMultiplier;
 
+    // Drift / Power-Slide state
+    const wantsDrift =
+      Boolean(input.drift) || (input.brake && input.steer !== 0);
+    const canDrift = wantsDrift && Math.abs(racer.speed) > PHYSICS.maxSpeed * 0.35;
+
+    if (canDrift) {
+      racer.isDrifting = true;
+      racer.driftCharge = Math.min(100, racer.driftCharge + 55 * dt);
+      racer.boostFuel = Math.min(
+        100,
+        racer.boostFuel + PHYSICS.driftNitroGainPerSec * dt
+      );
+    } else {
+      if (
+        racer.isDrifting &&
+        racer.driftCharge >= PHYSICS.miniTurboThreshold
+      ) {
+        this.miniTurboUntil = now + 900;
+        racer.speed = Math.max(
+          racer.speed,
+          PHYSICS.maxSpeed * PHYSICS.miniTurboBoostMultiplier
+        );
+      }
+      racer.isDrifting = false;
+      racer.driftCharge = Math.max(0, racer.driftCharge - 120 * dt);
+    }
+
     const isBoosting = input.boost && input.throttle && racer.boostFuel > 0;
     if (isBoosting) {
       racer.boostFuel = Math.max(0, racer.boostFuel - PHYSICS.boostDrainPerSec * dt);
-    } else {
+    } else if (!racer.isDrifting) {
       racer.boostFuel = Math.min(100, racer.boostFuel + PHYSICS.boostRegenPerSec * dt);
     }
 
-    const boostMult = isBoosting ? PHYSICS.boostMultiplier : 1;
-    const effectiveMaxSpeed = PHYSICS.maxSpeed * surfaceMult * boostMult;
+    const miniTurboActive = now < this.miniTurboUntil;
+    const boostMult = isBoosting
+      ? PHYSICS.boostMultiplier
+      : miniTurboActive
+        ? PHYSICS.miniTurboBoostMultiplier
+        : 1;
+    const driftSpeedMult = racer.isDrifting ? PHYSICS.driftSpeedRetention : 1;
+    const effectiveMaxSpeed =
+      PHYSICS.maxSpeed * surfaceMult * boostMult * driftSpeedMult;
 
-    if (input.throttle) {
+    if (input.throttle || racer.isDrifting) {
       racer.speed += PHYSICS.acceleration * boostMult * dt;
     } else if (input.brake) {
       if (racer.speed > 0) {
@@ -507,14 +584,15 @@ export class MotorRaceEngine {
 
     const speedRatio = Math.min(1, Math.abs(racer.speed) / 90);
     const turnDir = racer.speed >= 0 ? 1 : -1;
+    const turnMult = racer.isDrifting ? PHYSICS.driftTurnMultiplier : 1;
     racer.angle = normalizeAngle(
-      racer.angle + input.steer * PHYSICS.turnRateRad * speedRatio * turnDir * dt
+      racer.angle +
+        input.steer * PHYSICS.turnRateRad * turnMult * speedRatio * turnDir * dt
     );
 
     const nextX = racer.x + Math.cos(racer.angle) * racer.speed * dt;
     const nextY = racer.y + Math.sin(racer.angle) * racer.speed * dt;
 
-    // World boundary / outer barrier hit
     if (
       nextX < 24 ||
       nextX > TRACK.worldWidth - 24 ||
@@ -545,7 +623,7 @@ export class MotorRaceEngine {
       }
     }
 
-    // Highway obstacle cones -> slowdown + spark burst + camera shake
+    // Highway obstacle cones
     if (now - this.lastObstacleHitAt >= 1200) {
       for (const obs of HIGHWAY_OBSTACLES) {
         const dx = racer.x - obs.x;
@@ -582,7 +660,7 @@ export class MotorRaceEngine {
     }
   }
 
-  private updateChaseCamera(dt: number): void {
+  private updateChaseCamera(dt: number, now: number): void {
     const local = this.racers.get(this.room.sessionId);
     if (!local) return;
 
@@ -590,7 +668,7 @@ export class MotorRaceEngine {
     const fz = Math.sin(local.angle);
 
     // Dynamic FOV punch when boosting
-    const targetFov = local.isBoosting ? 74 : 62;
+    const targetFov = local.isBoosting ? 75 : 62;
     if (Math.abs(this.camera.fov - targetFov) > 0.05) {
       this.camera.fov = lerp(this.camera.fov, targetFov, Math.min(1, dt * 8));
       this.camera.updateProjectionMatrix();
@@ -625,6 +703,22 @@ export class MotorRaceEngine {
     }
 
     this.camera.lookAt(this.camLook);
+
+    // High-speed wind/speed streaks when boosting or at top speed
+    if (local.isBoosting || Math.abs(local.speed) > PHYSICS.maxSpeed * 0.88) {
+      this.streakAccum += dt;
+      const interval = local.isBoosting ? 0.025 : 0.06;
+      if (this.streakAccum >= interval && now > 0) {
+        this.streakAccum = 0;
+        this.particles.spawnSpeedStreak(
+          this.camPos.x,
+          this.camPos.y,
+          this.camPos.z,
+          local.angle,
+          local.isBoosting
+        );
+      }
+    }
   }
 
   private computeLocalPosition(): number {
@@ -665,7 +759,9 @@ export class MotorRaceEngine {
       boostFuel: Math.round(local?.boostFuel ?? 100),
       phase: this.phase,
       countdown: this.countdown,
-      elapsedMs: this.elapsedMs
+      elapsedMs: this.elapsedMs,
+      isDrifting: local?.isDrifting ?? false,
+      driftCharge: Math.round(local?.driftCharge ?? 0)
     });
   }
 

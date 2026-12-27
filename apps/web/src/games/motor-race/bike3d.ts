@@ -2,14 +2,85 @@ import * as THREE from 'three';
 
 export interface Bike3DVisual {
   root: THREE.Group;
+  slipGroup: THREE.Group;
   leanGroup: THREE.Group;
   frontWheel: THREE.Mesh;
   rearWheel: THREE.Mesh;
   flameLeft: THREE.Mesh;
   flameRight: THREE.Mesh;
+  exhaustHalo: THREE.Mesh;
   tailLightMat: THREE.MeshStandardMaterial;
+  tailHaloMat: THREE.MeshBasicMaterial;
   nameSprite: THREE.Sprite;
   dispose: () => void;
+}
+
+let cachedShadowTex: THREE.CanvasTexture | null = null;
+let cachedBeamTex: THREE.CanvasTexture | null = null;
+let cachedHaloTex: THREE.CanvasTexture | null = null;
+
+function getSharedBikeTextures(): {
+  shadowTex: THREE.CanvasTexture;
+  beamTex: THREE.CanvasTexture;
+  haloTex: THREE.CanvasTexture;
+} {
+  if (!cachedShadowTex) {
+    const c = document.createElement('canvas');
+    c.width = 64;
+    c.height = 64;
+    const ctx = c.getContext('2d');
+    if (ctx) {
+      const grad = ctx.createRadialGradient(32, 32, 4, 32, 32, 30);
+      grad.addColorStop(0, 'rgba(0, 0, 0, 0.72)');
+      grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, 64, 64);
+    }
+    cachedShadowTex = new THREE.CanvasTexture(c);
+  }
+
+  if (!cachedBeamTex) {
+    const c = document.createElement('canvas');
+    c.width = 128;
+    c.height = 64;
+    const ctx = c.getContext('2d');
+    if (ctx) {
+      const grad = ctx.createLinearGradient(0, 32, 128, 32);
+      grad.addColorStop(0, 'rgba(254, 240, 138, 0.38)');
+      grad.addColorStop(0.55, 'rgba(254, 240, 138, 0.14)');
+      grad.addColorStop(1, 'rgba(254, 240, 138, 0)');
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.moveTo(0, 26);
+      ctx.lineTo(128, 2);
+      ctx.lineTo(128, 62);
+      ctx.lineTo(0, 38);
+      ctx.closePath();
+      ctx.fill();
+    }
+    cachedBeamTex = new THREE.CanvasTexture(c);
+  }
+
+  if (!cachedHaloTex) {
+    const c = document.createElement('canvas');
+    c.width = 64;
+    c.height = 64;
+    const ctx = c.getContext('2d');
+    if (ctx) {
+      const grad = ctx.createRadialGradient(32, 32, 2, 32, 32, 30);
+      grad.addColorStop(0, 'rgba(255, 255, 255, 0.9)');
+      grad.addColorStop(1, 'rgba(255, 255, 255, 0)');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, 64, 64);
+    }
+    cachedHaloTex = new THREE.CanvasTexture(c);
+  }
+
+  return {
+    shadowTex: cachedShadowTex,
+    beamTex: cachedBeamTex,
+    haloTex: cachedHaloTex
+  };
 }
 
 function createNameplateTexture(text: string, isLocal: boolean): THREE.CanvasTexture {
@@ -41,8 +112,39 @@ export function createBike3D(
   isLocal: boolean
 ): Bike3DVisual {
   const root = new THREE.Group();
+  const slipGroup = new THREE.Group();
   const leanGroup = new THREE.Group();
-  root.add(leanGroup);
+  root.add(slipGroup);
+  slipGroup.add(leanGroup);
+
+  const { shadowTex, beamTex, haloTex } = getSharedBikeTextures();
+
+  // Soft ground contact shadow under the bike
+  const contactShadow = new THREE.Mesh(
+    new THREE.PlaneGeometry(28, 13),
+    new THREE.MeshBasicMaterial({
+      map: shadowTex,
+      transparent: true,
+      depthWrite: false
+    })
+  );
+  contactShadow.rotation.x = -Math.PI / 2;
+  contactShadow.position.set(0, 0.12, 0);
+  slipGroup.add(contactShadow);
+
+  // Headlight ground beam projected ahead onto asphalt
+  const headlightBeam = new THREE.Mesh(
+    new THREE.PlaneGeometry(58, 22),
+    new THREE.MeshBasicMaterial({
+      map: beamTex,
+      transparent: true,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false
+    })
+  );
+  headlightBeam.rotation.x = -Math.PI / 2;
+  headlightBeam.position.set(40, 0.16, 0);
+  slipGroup.add(headlightBeam);
 
   const primaryColor = new THREE.Color(colorHex || '#f97316');
   const fairingMat = new THREE.MeshStandardMaterial({
@@ -76,13 +178,23 @@ export function createBike3D(
     emissive: 0xef4444,
     emissiveIntensity: 0.8
   });
+  const tailHaloMat = new THREE.MeshBasicMaterial({
+    map: haloTex,
+    color: 0xef4444,
+    transparent: true,
+    opacity: 0.45,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false
+  });
   const flameMat = new THREE.MeshBasicMaterial({
     color: 0x22d3ee,
     transparent: true,
-    opacity: 0.9
+    opacity: 0.92,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false
   });
 
-  // Wheels (cylinder axis rotated to Z so they roll around Z)
+  // Wheels
   const wheelGeo = new THREE.CylinderGeometry(3.2, 3.2, 2.2, 16);
   wheelGeo.rotateX(Math.PI / 2);
 
@@ -121,16 +233,37 @@ export function createBike3D(
   handlebars.position.set(5.5, 8.5, 0);
   leanGroup.add(handlebars);
 
-  // Headlight & Taillight
+  // Headlight + additive halo
   const headlight = new THREE.Mesh(new THREE.BoxGeometry(1, 1.4, 2.2), headLightMat);
   headlight.position.set(12.2, 6.4, 0);
   leanGroup.add(headlight);
 
+  const headHalo = new THREE.Mesh(
+    new THREE.PlaneGeometry(7, 7),
+    new THREE.MeshBasicMaterial({
+      map: haloTex,
+      color: 0xfef08a,
+      transparent: true,
+      opacity: 0.55,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false
+    })
+  );
+  headHalo.rotation.y = Math.PI / 2;
+  headHalo.position.set(12.9, 6.4, 0);
+  leanGroup.add(headHalo);
+
+  // Taillight + additive glow halo
   const taillight = new THREE.Mesh(new THREE.BoxGeometry(1, 1.2, 2.4), tailLightMat);
   taillight.position.set(-6.8, 7.2, 0);
   leanGroup.add(taillight);
 
-  // Twin exhaust pipes + nitro flame cones
+  const tailHalo = new THREE.Mesh(new THREE.PlaneGeometry(7, 7), tailHaloMat);
+  tailHalo.rotation.y = -Math.PI / 2;
+  tailHalo.position.set(-7.6, 7.2, 0);
+  leanGroup.add(tailHalo);
+
+  // Twin exhaust pipes + nitro flame cones + additive exhaust halo
   const exhaustGeo = new THREE.CylinderGeometry(0.6, 0.7, 5, 8);
   exhaustGeo.rotateZ(Math.PI / 2);
   const exL = new THREE.Mesh(exhaustGeo, darkMetalMat);
@@ -140,19 +273,35 @@ export function createBike3D(
   exR.position.set(-7.5, 4.2, 2.2);
   leanGroup.add(exR);
 
-  const flameGeo = new THREE.ConeGeometry(1.1, 6, 8);
+  const flameGeo = new THREE.ConeGeometry(1.15, 7, 8);
   flameGeo.rotateZ(Math.PI / 2);
   const flameLeft = new THREE.Mesh(flameGeo, flameMat);
-  flameLeft.position.set(-12.5, 4.2, -2.2);
+  flameLeft.position.set(-13, 4.2, -2.2);
   flameLeft.visible = false;
   leanGroup.add(flameLeft);
 
   const flameRight = new THREE.Mesh(flameGeo, flameMat);
-  flameRight.position.set(-12.5, 4.2, 2.2);
+  flameRight.position.set(-13, 4.2, 2.2);
   flameRight.visible = false;
   leanGroup.add(flameRight);
 
-  // 3D Rider (tucked sportbike posture)
+  const exhaustHalo = new THREE.Mesh(
+    new THREE.PlaneGeometry(14, 14),
+    new THREE.MeshBasicMaterial({
+      map: haloTex,
+      color: 0x22d3ee,
+      transparent: true,
+      opacity: 0.7,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false
+    })
+  );
+  exhaustHalo.rotation.y = -Math.PI / 2;
+  exhaustHalo.position.set(-12, 4.2, 0);
+  exhaustHalo.visible = false;
+  leanGroup.add(exhaustHalo);
+
+  // 3D Rider
   const jacketMat = new THREE.MeshStandardMaterial({
     color: 0x1e293b,
     roughness: 0.6
@@ -189,12 +338,15 @@ export function createBike3D(
 
   return {
     root,
+    slipGroup,
     leanGroup,
     frontWheel,
     rearWheel,
     flameLeft,
     flameRight,
+    exhaustHalo,
     tailLightMat,
+    tailHaloMat,
     nameSprite,
     dispose() {
       nameTex.dispose();

@@ -12,6 +12,8 @@ export interface MotorRaceHudState {
   phase: RoomPhase;
   countdown: number;
   elapsedMs: number;
+  isDrifting?: boolean;
+  driftCharge?: number;
 }
 
 export interface MotorRaceCallbacks {

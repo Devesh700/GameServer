@@ -9,39 +9,74 @@ export interface Track3DHandle {
   dispose: () => void;
 }
 
-function createAsphaltTexture(): THREE.CanvasTexture {
-  const canvas = document.createElement('canvas');
-  canvas.width = 256;
-  canvas.height = 256;
-  const ctx = canvas.getContext('2d');
-  if (ctx) {
-    ctx.fillStyle = '#1b2232';
-    ctx.fillRect(0, 0, 256, 256);
+let cachedAsphaltMap: THREE.CanvasTexture | null = null;
+let cachedAsphaltRoughness: THREE.CanvasTexture | null = null;
 
-    // Subtle asphalt grain
-    for (let i = 0; i < 1600; i++) {
+function getAsphaltTextures(): {
+  map: THREE.CanvasTexture;
+  roughnessMap: THREE.CanvasTexture;
+} {
+  if (cachedAsphaltMap && cachedAsphaltRoughness) {
+    return { map: cachedAsphaltMap, roughnessMap: cachedAsphaltRoughness };
+  }
+
+  const colorCanvas = document.createElement('canvas');
+  colorCanvas.width = 256;
+  colorCanvas.height = 256;
+  const cCtx = colorCanvas.getContext('2d');
+
+  const roughCanvas = document.createElement('canvas');
+  roughCanvas.width = 256;
+  roughCanvas.height = 256;
+  const rCtx = roughCanvas.getContext('2d');
+
+  if (cCtx && rCtx) {
+    cCtx.fillStyle = '#182030';
+    cCtx.fillRect(0, 0, 256, 256);
+
+    rCtx.fillStyle = 'rgb(165, 165, 165)';
+    rCtx.fillRect(0, 0, 256, 256);
+
+    // Asphalt micro-grain + wet/worn specular streaks
+    for (let i = 0; i < 2400; i++) {
       const x = Math.random() * 256;
       const y = Math.random() * 256;
-      const v = 22 + Math.floor(Math.random() * 24);
-      ctx.fillStyle = `rgb(${v},${v + 5},${v + 14})`;
-      ctx.fillRect(x, y, 2, 2);
+      const v = 20 + Math.floor(Math.random() * 28);
+      cCtx.fillStyle = `rgb(${v},${v + 5},${v + 14})`;
+      cCtx.fillRect(x, y, 2, 2);
+
+      const rv = 110 + Math.floor(Math.random() * 110);
+      rCtx.fillStyle = `rgb(${rv},${rv},${rv})`;
+      rCtx.fillRect(x, y, 2, 2);
     }
 
-    // Subtle lane edge lines
-    ctx.fillStyle = 'rgba(248, 250, 252, 0.22)';
-    ctx.fillRect(0, 8, 256, 4);
-    ctx.fillRect(0, 244, 256, 4);
+    // Polished tire-track sheen along lanes
+    rCtx.fillStyle = 'rgba(85, 85, 85, 0.38)';
+    rCtx.fillRect(0, 56, 256, 36);
+    rCtx.fillRect(0, 164, 256, 36);
+
+    // Crisp lane edge lines
+    cCtx.fillStyle = 'rgba(248, 250, 252, 0.28)';
+    cCtx.fillRect(0, 8, 256, 4);
+    cCtx.fillRect(0, 244, 256, 4);
 
     // Dashed amber center highway line
-    ctx.fillStyle = 'rgba(245, 158, 11, 0.78)';
-    ctx.fillRect(16, 125, 96, 6);
-    ctx.fillRect(144, 125, 96, 6);
+    cCtx.fillStyle = 'rgba(245, 158, 11, 0.85)';
+    cCtx.fillRect(16, 125, 96, 6);
+    cCtx.fillRect(144, 125, 96, 6);
   }
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.wrapS = THREE.RepeatWrapping;
-  tex.wrapT = THREE.RepeatWrapping;
-  tex.anisotropy = 4;
-  return tex;
+
+  cachedAsphaltMap = new THREE.CanvasTexture(colorCanvas);
+  cachedAsphaltMap.wrapS = THREE.RepeatWrapping;
+  cachedAsphaltMap.wrapT = THREE.RepeatWrapping;
+  cachedAsphaltMap.anisotropy = 4;
+
+  cachedAsphaltRoughness = new THREE.CanvasTexture(roughCanvas);
+  cachedAsphaltRoughness.wrapS = THREE.RepeatWrapping;
+  cachedAsphaltRoughness.wrapT = THREE.RepeatWrapping;
+  cachedAsphaltRoughness.anisotropy = 4;
+
+  return { map: cachedAsphaltMap, roughnessMap: cachedAsphaltRoughness };
 }
 
 function createCheckeredTexture(): THREE.CanvasTexture {
@@ -53,7 +88,7 @@ function createCheckeredTexture(): THREE.CanvasTexture {
     const size = 16;
     for (let y = 0; y < 32; y += size) {
       for (let x = 0; x < 128; x += size) {
-        const even = ((x / size) + (y / size)) % 2 === 0;
+        const even = (x / size + y / size) % 2 === 0;
         ctx.fillStyle = even ? '#f8fafc' : '#0f172a';
         ctx.fillRect(x, y, size, size);
       }
@@ -73,7 +108,7 @@ function createGroundTexture(): THREE.CanvasTexture {
   if (ctx) {
     ctx.fillStyle = '#070b14';
     ctx.fillRect(0, 0, 256, 256);
-    ctx.strokeStyle = 'rgba(30, 41, 59, 0.45)';
+    ctx.strokeStyle = 'rgba(30, 41, 59, 0.4)';
     ctx.lineWidth = 2;
     ctx.strokeRect(0, 0, 256, 256);
   }
@@ -82,6 +117,21 @@ function createGroundTexture(): THREE.CanvasTexture {
   tex.wrapT = THREE.RepeatWrapping;
   tex.repeat.set(48, 48);
   return tex;
+}
+
+function createRadialGlowTexture(inner: string, outer: string): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 128;
+  canvas.height = 128;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    const grad = ctx.createRadialGradient(64, 64, 6, 64, 64, 62);
+    grad.addColorStop(0, inner);
+    grad.addColorStop(1, outer);
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, 128, 128);
+  }
+  return new THREE.CanvasTexture(canvas);
 }
 
 function buildRibbonGeometry(
@@ -108,7 +158,6 @@ function buildRibbonGeometry(
     const nz = dx / segLen;
 
     const baseVert = i * 4;
-    // Left A, Right A, Left B, Right B
     positions.push(
       a.x + nx * halfW, yHeight, a.y + nz * halfW,
       a.x - nx * halfW, yHeight, a.y - nz * halfW,
@@ -144,67 +193,74 @@ export function buildMotorTrack3D(): Track3DHandle {
   // Ground plane
   const groundTex = createGroundTexture();
   textures.push(groundTex);
-  const groundGeo = new THREE.PlaneGeometry(5000, 5000);
-  const groundMat = new THREE.MeshStandardMaterial({
-    map: groundTex,
-    roughness: 0.95,
-    metalness: 0.05
-  });
-  const ground = new THREE.Mesh(groundGeo, groundMat);
+  const ground = new THREE.Mesh(
+    new THREE.PlaneGeometry(5000, 5000),
+    new THREE.MeshStandardMaterial({
+      map: groundTex,
+      roughness: 0.95,
+      metalness: 0.05
+    })
+  );
   ground.rotation.x = -Math.PI / 2;
   ground.position.set(track.worldWidth / 2, -0.05, track.worldHeight / 2);
   group.add(ground);
 
-  // Corner joint discs so sharp corners have seamless asphalt & curb joins
+  // Instanced corner discs for seamless asphalt & curb joins
   const cornerAsphaltMat = new THREE.MeshStandardMaterial({
-    color: 0x1b2232,
-    roughness: 0.85,
-    metalness: 0.1
+    color: 0x182030,
+    roughness: 0.65,
+    metalness: 0.15
   });
   const cornerCurbMat = new THREE.MeshStandardMaterial({
     color: 0x334155,
     roughness: 0.7
   });
-  const jointRoadGeo = new THREE.CylinderGeometry(
-    track.roadWidth / 2,
-    track.roadWidth / 2,
-    0.04,
-    24
+  const wpCount = track.waypoints.length;
+  const curbDiscs = new THREE.InstancedMesh(
+    new THREE.CylinderGeometry(track.roadWidth / 2 + 8, track.roadWidth / 2 + 8, 0.02, 24),
+    cornerCurbMat,
+    wpCount
   );
-  const jointCurbGeo = new THREE.CylinderGeometry(
-    track.roadWidth / 2 + 8,
-    track.roadWidth / 2 + 8,
-    0.02,
-    24
+  const roadDiscs = new THREE.InstancedMesh(
+    new THREE.CylinderGeometry(track.roadWidth / 2, track.roadWidth / 2, 0.04, 24),
+    cornerAsphaltMat,
+    wpCount
   );
-  for (const wp of track.waypoints) {
-    const curbDisc = new THREE.Mesh(jointCurbGeo, cornerCurbMat);
-    curbDisc.position.set(wp.x, 0.01, wp.y);
-    group.add(curbDisc);
+  const dummy = new THREE.Object3D();
+  track.waypoints.forEach((wp, idx) => {
+    dummy.position.set(wp.x, 0.01, wp.y);
+    dummy.rotation.set(0, 0, 0);
+    dummy.scale.set(1, 1, 1);
+    dummy.updateMatrix();
+    curbDiscs.setMatrixAt(idx, dummy.matrix);
 
-    const roadDisc = new THREE.Mesh(jointRoadGeo, cornerAsphaltMat);
-    roadDisc.position.set(wp.x, 0.03, wp.y);
-    group.add(roadDisc);
-  }
+    dummy.position.set(wp.x, 0.03, wp.y);
+    dummy.updateMatrix();
+    roadDiscs.setMatrixAt(idx, dummy.matrix);
+  });
+  group.add(curbDiscs, roadDiscs);
 
   // Curb ribbon
-  const curbGeo = buildRibbonGeometry(track.waypoints, track.roadWidth + 16, 0.02, 0.02);
-  const curbMesh = new THREE.Mesh(curbGeo, cornerCurbMat);
+  const curbMesh = new THREE.Mesh(
+    buildRibbonGeometry(track.waypoints, track.roadWidth + 16, 0.02, 0.02),
+    cornerCurbMat
+  );
   group.add(curbMesh);
 
-  // Main asphalt highway ribbon
-  const asphaltTex = createAsphaltTexture();
-  textures.push(asphaltTex);
-  const roadGeo = buildRibbonGeometry(track.waypoints, track.roadWidth, 0.05, 0.018);
-  const roadMat = new THREE.MeshStandardMaterial({
-    map: asphaltTex,
-    roughness: 0.78,
-    metalness: 0.12
-  });
-  const roadMesh = new THREE.Mesh(roadGeo, roadMat);
+  // Main asphalt highway ribbon with procedural grain + roughness sheen
+  const { map: asphaltMap, roughnessMap: asphaltRough } = getAsphaltTextures();
+  const roadMesh = new THREE.Mesh(
+    buildRibbonGeometry(track.waypoints, track.roadWidth, 0.05, 0.018),
+    new THREE.MeshStandardMaterial({
+      map: asphaltMap,
+      roughnessMap: asphaltRough,
+      roughness: 0.75,
+      metalness: 0.18
+    })
+  );
   group.add(roadMesh);
 
-  // Sleek outer guardrails & sparse streetlights along segments
+  // Guardrails, instanced barrier posts & instanced streetlights
   const railMat = new THREE.MeshStandardMaterial({
     color: 0x64748b,
     metalness: 0.6,
@@ -213,21 +269,14 @@ export function buildMotorTrack3D(): Track3DHandle {
   const railAccentMat = new THREE.MeshStandardMaterial({
     color: 0xf97316,
     emissive: 0xf97316,
-    emissiveIntensity: 0.5
-  });
-  const poleMat = new THREE.MeshStandardMaterial({
-    color: 0x475569,
-    metalness: 0.7,
-    roughness: 0.3
-  });
-  const lampMat = new THREE.MeshStandardMaterial({
-    color: 0xfef08a,
-    emissive: 0xfde047,
-    emissiveIntensity: 1.5
+    emissiveIntensity: 0.55
   });
 
   const pts = track.waypoints;
   const railOffset = track.roadWidth / 2 + 12;
+  const postTransforms: Array<{ x: number; z: number; ry: number }> = [];
+  const lightTransforms: Array<{ x: number; z: number; nx: number; nz: number; ry: number }> = [];
+
   for (let i = 0; i < pts.length; i++) {
     const a = pts[i];
     const b = pts[(i + 1) % pts.length];
@@ -245,41 +294,104 @@ export function buildMotorTrack3D(): Track3DHandle {
       const midX = (a.x + b.x) / 2 + nx * railOffset * side;
       const midZ = (a.y + b.y) / 2 + nz * railOffset * side;
 
-      const railGeo = new THREE.BoxGeometry(Math.max(10, len - 24), 2.4, 2);
-      const rail = new THREE.Mesh(railGeo, railMat);
+      const rail = new THREE.Mesh(
+        new THREE.BoxGeometry(Math.max(10, len - 24), 2.4, 2),
+        railMat
+      );
       rail.position.set(midX, 3.2, midZ);
       rail.rotation.y = -angle;
       group.add(rail);
 
-      const stripGeo = new THREE.BoxGeometry(Math.max(10, len - 24), 0.7, 2.2);
-      const strip = new THREE.Mesh(stripGeo, railAccentMat);
+      const strip = new THREE.Mesh(
+        new THREE.BoxGeometry(Math.max(10, len - 24), 0.7, 2.2),
+        railAccentMat
+      );
       strip.position.set(midX, 3.8, midZ);
       strip.rotation.y = -angle;
       group.add(strip);
+
+      const postCount = Math.max(2, Math.floor(len / 85));
+      for (let p = 0; p <= postCount; p++) {
+        const t = p / postCount;
+        postTransforms.push({
+          x: a.x + dx * t + nx * railOffset * side,
+          z: a.y + dz * t + nz * railOffset * side,
+          ry: -angle
+        });
+      }
     }
 
-    // Minimalist streetlight poles (1-2 per segment)
     const poleCount = len > 450 ? 2 : 1;
     for (let p = 0; p < poleCount; p++) {
       const t = (p + 0.5) / poleCount;
-      const px = a.x + dx * t + nx * (railOffset + 8);
-      const pz = a.y + dz * t + nz * (railOffset + 8);
-
-      const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.9, 1.2, 34, 8), poleMat);
-      pole.position.set(px, 17, pz);
-      group.add(pole);
-
-      const arm = new THREE.Mesh(new THREE.BoxGeometry(10, 1, 1), poleMat);
-      arm.position.set(px - nx * 4, 34, pz - nz * 4);
-      arm.rotation.y = -angle;
-      group.add(arm);
-
-      const lamp = new THREE.Mesh(new THREE.BoxGeometry(5, 1.2, 3), lampMat);
-      lamp.position.set(px - nx * 8, 33.4, pz - nz * 8);
-      lamp.rotation.y = -angle;
-      group.add(lamp);
+      lightTransforms.push({
+        x: a.x + dx * t + nx * (railOffset + 8),
+        z: a.y + dz * t + nz * (railOffset + 8),
+        nx,
+        nz,
+        ry: -angle
+      });
     }
   }
+
+  // Instanced guardrail posts
+  const postInst = new THREE.InstancedMesh(
+    new THREE.BoxGeometry(1.8, 5, 1.8),
+    railMat,
+    postTransforms.length
+  );
+  postTransforms.forEach((pt, idx) => {
+    dummy.position.set(pt.x, 2.5, pt.z);
+    dummy.rotation.set(0, pt.ry, 0);
+    dummy.scale.set(1, 1, 1);
+    dummy.updateMatrix();
+    postInst.setMatrixAt(idx, dummy.matrix);
+  });
+  group.add(postInst);
+
+  // Instanced streetlights
+  const poleMat = new THREE.MeshStandardMaterial({
+    color: 0x475569,
+    metalness: 0.7,
+    roughness: 0.3
+  });
+  const lampMat = new THREE.MeshStandardMaterial({
+    color: 0xfef08a,
+    emissive: 0xfde047,
+    emissiveIntensity: 1.6
+  });
+  const polesInst = new THREE.InstancedMesh(
+    new THREE.CylinderGeometry(0.9, 1.2, 34, 8),
+    poleMat,
+    lightTransforms.length
+  );
+  const armsInst = new THREE.InstancedMesh(
+    new THREE.BoxGeometry(10, 1, 1),
+    poleMat,
+    lightTransforms.length
+  );
+  const lampsInst = new THREE.InstancedMesh(
+    new THREE.BoxGeometry(5, 1.2, 3),
+    lampMat,
+    lightTransforms.length
+  );
+  lightTransforms.forEach((lt, idx) => {
+    dummy.position.set(lt.x, 17, lt.z);
+    dummy.rotation.set(0, 0, 0);
+    dummy.updateMatrix();
+    polesInst.setMatrixAt(idx, dummy.matrix);
+
+    dummy.position.set(lt.x - lt.nx * 4, 34, lt.z - lt.nz * 4);
+    dummy.rotation.set(0, lt.ry, 0);
+    dummy.updateMatrix();
+    armsInst.setMatrixAt(idx, dummy.matrix);
+
+    dummy.position.set(lt.x - lt.nx * 8, 33.4, lt.z - lt.nz * 8);
+    dummy.rotation.set(0, lt.ry, 0);
+    dummy.updateMatrix();
+    lampsInst.setMatrixAt(idx, dummy.matrix);
+  });
+  group.add(polesInst, armsInst, lampsInst);
 
   // Start/Finish Arch at checkpoint 0
   const startCp = track.checkpoints[0];
@@ -287,10 +399,9 @@ export function buildMotorTrack3D(): Track3DHandle {
     const checkTex = createCheckeredTexture();
     textures.push(checkTex);
 
-    const lineMat = new THREE.MeshBasicMaterial({ map: checkTex });
     const lineMesh = new THREE.Mesh(
       new THREE.PlaneGeometry(24, track.roadWidth),
-      lineMat
+      new THREE.MeshBasicMaterial({ map: checkTex })
     );
     lineMesh.rotation.x = -Math.PI / 2;
     lineMesh.position.set(startCp.x, 0.12, startCp.y);
@@ -304,7 +415,7 @@ export function buildMotorTrack3D(): Track3DHandle {
     const archGlowMat = new THREE.MeshStandardMaterial({
       color: 0xf97316,
       emissive: 0xf97316,
-      emissiveIntensity: 1.4
+      emissiveIntensity: 1.5
     });
 
     const halfSpan = track.roadWidth / 2 + 10;
@@ -329,24 +440,43 @@ export function buildMotorTrack3D(): Track3DHandle {
     group.add(banner);
   }
 
-  // Nitro boost pads on the highway
+  // Nitro boost pads with additive glow halos
+  const padHaloTex = createRadialGlowTexture(
+    'rgba(34, 211, 238, 0.85)',
+    'rgba(34, 211, 238, 0)'
+  );
+  textures.push(padHaloTex);
+  const padHaloMat = new THREE.MeshBasicMaterial({
+    map: padHaloTex,
+    transparent: true,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false
+  });
   const padCoreMat = new THREE.MeshStandardMaterial({
     color: 0x06b6d4,
     emissive: 0x22d3ee,
-    emissiveIntensity: 1.3,
+    emissiveIntensity: 1.4,
     transparent: true,
-    opacity: 0.85
+    opacity: 0.88
   });
   const padRingMat = new THREE.MeshBasicMaterial({
     color: 0x67e8f9,
     transparent: true,
-    opacity: 0.75,
+    opacity: 0.8,
     side: THREE.DoubleSide
   });
 
   for (const pad of track.boostPads) {
+    const halo = new THREE.Mesh(
+      new THREE.PlaneGeometry(pad.radius * 3, pad.radius * 3),
+      padHaloMat
+    );
+    halo.rotation.x = -Math.PI / 2;
+    halo.position.set(pad.x, 0.14, pad.y);
+    group.add(halo);
+
     const disc = new THREE.Mesh(
-      new THREE.CylinderGeometry(pad.radius * 0.75, pad.radius * 0.75, 0.3, 24),
+      new THREE.CylinderGeometry(pad.radius * 0.72, pad.radius * 0.72, 0.3, 24),
       padCoreMat
     );
     disc.position.set(pad.x, 0.2, pad.y);
@@ -357,72 +487,97 @@ export function buildMotorTrack3D(): Track3DHandle {
       padRingMat
     );
     ring.rotation.x = -Math.PI / 2;
-    ring.position.set(pad.x, 0.25, pad.y);
+    ring.position.set(pad.x, 0.26, pad.y);
     group.add(ring);
     boostPadRings.push(ring);
   }
 
-  // 3D Highway Obstacle Cones
-  const coneBaseMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.8 });
-  const coneBodyMat = new THREE.MeshStandardMaterial({
-    color: 0xf97316,
-    emissive: 0xea580c,
-    emissiveIntensity: 0.25,
-    roughness: 0.45
+  // Instanced 3D Highway Obstacle Cones
+  const coneCount = HIGHWAY_OBSTACLES.length;
+  const coneBases = new THREE.InstancedMesh(
+    new THREE.BoxGeometry(16, 2, 16),
+    new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.8 }),
+    coneCount
+  );
+  const coneBodies = new THREE.InstancedMesh(
+    new THREE.ConeGeometry(6.5, 18, 12),
+    new THREE.MeshStandardMaterial({
+      color: 0xf97316,
+      emissive: 0xea580c,
+      emissiveIntensity: 0.3,
+      roughness: 0.45
+    }),
+    coneCount
+  );
+  const coneStripes = new THREE.InstancedMesh(
+    new THREE.CylinderGeometry(3.4, 4.7, 4.5, 12),
+    new THREE.MeshStandardMaterial({
+      color: 0xf8fafc,
+      emissive: 0xe2e8f0,
+      emissiveIntensity: 0.4
+    }),
+    coneCount
+  );
+  HIGHWAY_OBSTACLES.forEach((obs, idx) => {
+    dummy.rotation.set(0, 0, 0);
+    dummy.scale.set(1, 1, 1);
+
+    dummy.position.set(obs.x, 1, obs.y);
+    dummy.updateMatrix();
+    coneBases.setMatrixAt(idx, dummy.matrix);
+
+    dummy.position.set(obs.x, 10, obs.y);
+    dummy.updateMatrix();
+    coneBodies.setMatrixAt(idx, dummy.matrix);
+
+    dummy.position.set(obs.x, 10, obs.y);
+    dummy.updateMatrix();
+    coneStripes.setMatrixAt(idx, dummy.matrix);
   });
-  const coneStripeMat = new THREE.MeshStandardMaterial({
-    color: 0xf8fafc,
-    emissive: 0xe2e8f0,
-    emissiveIntensity: 0.35
-  });
+  group.add(coneBases, coneBodies, coneStripes);
 
-  for (const obs of HIGHWAY_OBSTACLES) {
-    const coneGroup = new THREE.Group();
-    coneGroup.position.set(obs.x, 0, obs.y);
-
-    const base = new THREE.Mesh(new THREE.BoxGeometry(16, 2, 16), coneBaseMat);
-    base.position.y = 1;
-    coneGroup.add(base);
-
-    const cone = new THREE.Mesh(new THREE.ConeGeometry(6.5, 18, 12), coneBodyMat);
-    cone.position.y = 10;
-    coneGroup.add(cone);
-
-    const stripe = new THREE.Mesh(new THREE.CylinderGeometry(3.4, 4.7, 4.5, 12), coneStripeMat);
-    stripe.position.y = 10;
-    coneGroup.add(stripe);
-
-    group.add(coneGroup);
-  }
-
-  // Distant low-poly skyline silhouettes around perimeter
-  const skylineMat = new THREE.MeshStandardMaterial({
-    color: 0x0f172a,
-    roughness: 0.9,
-    metalness: 0.2
-  });
-  const windowStripMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8 });
+  // Instanced distant low-poly skyline silhouettes
+  const towerCount = 24;
+  const skylineInst = new THREE.InstancedMesh(
+    new THREE.BoxGeometry(1, 1, 1),
+    new THREE.MeshStandardMaterial({
+      color: 0x0f172a,
+      roughness: 0.9,
+      metalness: 0.2
+    }),
+    towerCount
+  );
+  const skylineGlowInst = new THREE.InstancedMesh(
+    new THREE.BoxGeometry(1, 1, 1),
+    new THREE.MeshBasicMaterial({ color: 0x38bdf8 }),
+    towerCount / 2
+  );
   const centerX = track.worldWidth / 2;
   const centerZ = track.worldHeight / 2;
+  let glowIdx = 0;
 
-  for (let i = 0; i < 24; i++) {
-    const theta = (i / 24) * Math.PI * 2;
+  for (let i = 0; i < towerCount; i++) {
+    const theta = (i / towerCount) * Math.PI * 2;
     const dist = 1250 + (i % 3) * 180;
     const bx = centerX + Math.cos(theta) * dist;
     const bz = centerZ + Math.sin(theta) * dist;
     const h = 140 + ((i * 67) % 240);
     const w = 70 + ((i * 31) % 60);
 
-    const building = new THREE.Mesh(new THREE.BoxGeometry(w, h, w), skylineMat);
-    building.position.set(bx, h / 2, bz);
-    group.add(building);
+    dummy.position.set(bx, h / 2, bz);
+    dummy.rotation.set(0, theta, 0);
+    dummy.scale.set(w, h, w);
+    dummy.updateMatrix();
+    skylineInst.setMatrixAt(i, dummy.matrix);
 
-    if (i % 2 === 0) {
-      const glow = new THREE.Mesh(new THREE.BoxGeometry(w + 1, 6, w + 1), windowStripMat);
-      glow.position.set(bx, h - 18, bz);
-      group.add(glow);
+    if (i % 2 === 0 && glowIdx < towerCount / 2) {
+      dummy.position.set(bx, h - 18, bz);
+      dummy.scale.set(w + 1, 6, w + 1);
+      dummy.updateMatrix();
+      skylineGlowInst.setMatrixAt(glowIdx++, dummy.matrix);
     }
   }
+  group.add(skylineInst, skylineGlowInst);
 
   return {
     group,
@@ -438,7 +593,7 @@ export function buildMotorTrack3D(): Track3DHandle {
         tex.dispose();
       }
       group.traverse((obj) => {
-        if (obj instanceof THREE.Mesh) {
+        if (obj instanceof THREE.Mesh || obj instanceof THREE.InstancedMesh) {
           obj.geometry.dispose();
           if (Array.isArray(obj.material)) {
             obj.material.forEach((m) => m.dispose());
