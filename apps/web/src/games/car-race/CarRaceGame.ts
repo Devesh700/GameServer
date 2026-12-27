@@ -1,7 +1,9 @@
 import * as THREE from 'three';
 import type { Room } from 'colyseus.js';
 import {
+  getGear,
   LAPS_TO_WIN,
+  speedToKmh,
   TRACKS,
   VEHICLE_PHYSICS,
   type PlayerInput,
@@ -28,19 +30,25 @@ interface VehicleVisualState {
   renderAngle: number;
   renderSpeed: number;
   renderSlip: number;
+  renderPitch: number;
+  renderRoll: number;
 }
 
 interface LocalPredictionState {
   initialized: boolean;
   x: number;
   y: number;
+  vx: number;
+  vy: number;
   angle: number;
   speed: number;
+  steerSmoothed: number;
   boostFuel: number;
   isBoosting: boolean;
   isDrifting: boolean;
   driftCharge: number;
   miniTurboRemaining: number;
+  accelSignal: number;
 }
 
 function normalizeAngle(angle: number): number {
@@ -140,13 +148,17 @@ export class CarRaceGame {
     initialized: false,
     x: 0,
     y: 0,
+    vx: 0,
+    vy: 0,
     angle: 0,
     speed: 0,
+    steerSmoothed: 0,
     boostFuel: 100,
     isBoosting: false,
     isDrifting: false,
     driftCharge: 0,
-    miniTurboRemaining: 0
+    miniTurboRemaining: 0,
+    accelSignal: 0
   };
 
   private phase: RoomPhase = 'waiting';
@@ -379,7 +391,9 @@ export class CarRaceGame {
           renderZ: snap.y,
           renderAngle: snap.angle,
           renderSpeed: snap.speed,
-          renderSlip: 0
+          renderSlip: 0,
+          renderPitch: 0,
+          renderRoll: 0
         });
       }
 
@@ -388,16 +402,7 @@ export class CarRaceGame {
           (prevPhase === 'finished' || prevPhase === 'racing') &&
           (nextPhase === 'waiting' || nextPhase === 'countdown');
         if (!this.localPred.initialized || phaseReset) {
-          this.localPred.initialized = true;
-          this.localPred.x = snap.x;
-          this.localPred.y = snap.y;
-          this.localPred.angle = snap.angle;
-          this.localPred.speed = snap.speed;
-          this.localPred.boostFuel = snap.boostFuel;
-          this.localPred.isBoosting = false;
-          this.localPred.isDrifting = false;
-          this.localPred.driftCharge = 0;
-          this.localPred.miniTurboRemaining = 0;
+          this.initLocalPrediction(snap);
         }
       }
     });
@@ -410,6 +415,23 @@ export class CarRaceGame {
         this.serverVehicles.delete(id);
       }
     }
+  }
+
+  private initLocalPrediction(snap: ServerVehicleSnapshot): void {
+    this.localPred.initialized = true;
+    this.localPred.x = snap.x;
+    this.localPred.y = snap.y;
+    this.localPred.angle = snap.angle;
+    this.localPred.speed = snap.speed;
+    this.localPred.vx = Math.cos(snap.angle) * snap.speed;
+    this.localPred.vy = Math.sin(snap.angle) * snap.speed;
+    this.localPred.steerSmoothed = 0;
+    this.localPred.boostFuel = snap.boostFuel;
+    this.localPred.isBoosting = false;
+    this.localPred.isDrifting = false;
+    this.localPred.driftCharge = 0;
+    this.localPred.miniTurboRemaining = 0;
+    this.localPred.accelSignal = 0;
   }
 
   private sampleInput(): Omit<PlayerInput, 'seq'> {
@@ -493,12 +515,7 @@ export class CarRaceGame {
     const serverLocal = this.serverVehicles.get(this.room.sessionId);
     if (!this.localPred.initialized) {
       if (!serverLocal) return;
-      this.localPred.initialized = true;
-      this.localPred.x = serverLocal.x;
-      this.localPred.y = serverLocal.y;
-      this.localPred.angle = serverLocal.angle;
-      this.localPred.speed = serverLocal.speed;
-      this.localPred.boostFuel = serverLocal.boostFuel;
+      this.initLocalPrediction(serverLocal);
     }
 
     if (serverLocal?.finished) {
@@ -510,19 +527,33 @@ export class CarRaceGame {
     const onTrack = this.isOnTrack(this.localPred.x, this.localPred.y);
     const surfaceMult = onTrack ? 1 : phys.offTrackMultiplier;
 
-    if (this.localPred.miniTurboRemaining > 0) {
-      this.localPred.miniTurboRemaining = Math.max(
-        0,
-        this.localPred.miniTurboRemaining - dt
-      );
+    // 1. Progressive steering ramp
+    const rampRate =
+      input.steer === 0 ? phys.steerRampRate * 1.4 : phys.steerRampRate;
+    const steerDelta = input.steer - this.localPred.steerSmoothed;
+    const maxStep = rampRate * dt;
+    if (Math.abs(steerDelta) <= maxStep) {
+      this.localPred.steerSmoothed = input.steer;
+    } else {
+      this.localPred.steerSmoothed += Math.sign(steerDelta) * maxStep;
     }
 
-    // Drift detection & charge
+    // 2. Decompose velocity into forward & lateral components
+    let fx = Math.cos(this.localPred.angle);
+    let fy = Math.sin(this.localPred.angle);
+    let rx = -fy;
+    let ry = fx;
+
+    let forwardSpeed = this.localPred.vx * fx + this.localPred.vy * fy;
+    let lateralSpeed = this.localPred.vx * rx + this.localPred.vy * ry;
+    const prevForwardSpeed = forwardSpeed;
+
+    // 3. Drift & Mini-Turbo
     const wantsDrift = Boolean(input.drift) || (input.brake && input.steer !== 0);
     const canDrift =
       wantsDrift &&
-      input.steer !== 0 &&
-      this.localPred.speed > phys.maxSpeed * 0.35;
+      forwardSpeed >= phys.maxSpeed * 0.35 &&
+      (input.steer !== 0 || this.localPred.isDrifting);
 
     if (canDrift) {
       this.localPred.isDrifting = true;
@@ -534,19 +565,23 @@ export class CarRaceGame {
         100,
         this.localPred.boostFuel + phys.driftNitroGainPerSec * dt
       );
-    } else {
-      if (
-        this.localPred.isDrifting &&
-        this.localPred.driftCharge >= phys.miniTurboThreshold
-      ) {
+    } else if (this.localPred.isDrifting) {
+      if (this.localPred.driftCharge >= phys.miniTurboThreshold) {
         this.localPred.miniTurboRemaining = 0.9;
-        this.localPred.speed = Math.max(
-          this.localPred.speed,
+        forwardSpeed = Math.max(
+          forwardSpeed,
           phys.maxSpeed * phys.miniTurboBoostMultiplier
         );
       }
       this.localPred.isDrifting = false;
       this.localPred.driftCharge = 0;
+    }
+
+    if (this.localPred.miniTurboRemaining > 0) {
+      this.localPred.miniTurboRemaining = Math.max(
+        0,
+        this.localPred.miniTurboRemaining - dt
+      );
     }
 
     const isBoosting =
@@ -571,60 +606,103 @@ export class CarRaceGame {
       isBoosting ? phys.boostMultiplier : 1,
       miniTurboMult
     );
-    const driftSpeedMult = this.localPred.isDrifting
-      ? phys.driftSpeedRetention
-      : 1;
+    const driftSpeedMult =
+      this.localPred.isDrifting && boostMult === 1
+        ? phys.driftSpeedRetention
+        : 1;
     const effectiveMaxSpeed =
       phys.maxSpeed * surfaceMult * boostMult * driftSpeedMult;
 
-    if (input.throttle || this.localPred.isDrifting) {
-      this.localPred.speed += phys.acceleration * boostMult * dt;
+    // 4. Torque curve
+    const speedFactor = Math.min(
+      1,
+      Math.abs(forwardSpeed) / Math.max(1, effectiveMaxSpeed)
+    );
+    const torqueScale = 1.25 - 0.55 * speedFactor;
+
+    if (this.localPred.isDrifting) {
+      const targetDriftSpeed =
+        phys.maxSpeed * surfaceMult * phys.driftSpeedRetention;
+      if (forwardSpeed < targetDriftSpeed && input.throttle) {
+        forwardSpeed += phys.acceleration * 0.85 * torqueScale * dt;
+      } else if (forwardSpeed > effectiveMaxSpeed) {
+        forwardSpeed = Math.max(
+          effectiveMaxSpeed,
+          forwardSpeed - phys.friction * 0.7 * dt
+        );
+      }
+    } else if (input.throttle) {
+      forwardSpeed += phys.acceleration * boostMult * torqueScale * dt;
     } else if (input.brake) {
-      if (this.localPred.speed > 0) {
-        this.localPred.speed -= phys.brakeDeceleration * dt;
+      if (forwardSpeed > 0) {
+        forwardSpeed -= phys.brakeDeceleration * dt;
       } else {
-        this.localPred.speed -= phys.acceleration * 0.6 * dt;
+        forwardSpeed -= phys.acceleration * 0.6 * dt;
       }
     } else {
-      if (this.localPred.speed > 0) {
-        this.localPred.speed = Math.max(
-          0,
-          this.localPred.speed - phys.friction * dt
-        );
-      } else if (this.localPred.speed < 0) {
-        this.localPred.speed = Math.min(
-          0,
-          this.localPred.speed + phys.friction * dt
-        );
+      if (forwardSpeed > 0) {
+        forwardSpeed = Math.max(0, forwardSpeed - phys.friction * dt);
+      } else if (forwardSpeed < 0) {
+        forwardSpeed = Math.min(0, forwardSpeed + phys.friction * dt);
       }
     }
 
-    if (!onTrack && this.localPred.speed > effectiveMaxSpeed) {
-      this.localPred.speed = Math.max(
+    if (!onTrack && forwardSpeed > effectiveMaxSpeed) {
+      forwardSpeed = Math.max(
         effectiveMaxSpeed,
-        this.localPred.speed - phys.friction * 2.2 * dt
+        forwardSpeed - phys.friction * 2.2 * dt
       );
     }
 
-    this.localPred.speed = Math.max(
+    forwardSpeed = Math.max(
       -phys.reverseMaxSpeed,
-      Math.min(effectiveMaxSpeed, this.localPred.speed)
+      Math.min(effectiveMaxSpeed, forwardSpeed)
     );
 
-    const speedRatio = Math.min(1, Math.abs(this.localPred.speed) / 90);
-    const turnDir = this.localPred.speed >= 0 ? 1 : -1;
+    // Track longitudinal acceleration signal for body pitch weight transfer
+    const rawAccel = dt > 0 ? (forwardSpeed - prevForwardSpeed) / dt : 0;
+    this.localPred.accelSignal = lerp(
+      this.localPred.accelSignal,
+      rawAccel / Math.max(1, phys.acceleration),
+      1 - Math.exp(-12 * dt)
+    );
+
+    // 5. Speed-sensitive turn rate & high-speed stability
+    const speedRatio = Math.min(1, Math.abs(forwardSpeed) / 110);
+    const highSpeedStability =
+      1 - 0.25 * Math.min(1, Math.abs(forwardSpeed) / phys.maxSpeed);
+    const turnDir = forwardSpeed >= -5 ? 1 : -1;
     const turnMult = this.localPred.isDrifting ? phys.driftTurnMultiplier : 1;
+
     this.localPred.angle = normalizeAngle(
       this.localPred.angle +
-        input.steer * phys.turnRateRad * turnMult * speedRatio * turnDir * dt
+        this.localPred.steerSmoothed *
+          phys.turnRateRad *
+          turnMult *
+          speedRatio *
+          highSpeedStability *
+          turnDir *
+          dt
     );
 
-    this.localPred.x +=
-      Math.cos(this.localPred.angle) * this.localPred.speed * dt;
-    this.localPred.y +=
-      Math.sin(this.localPred.angle) * this.localPred.speed * dt;
+    // 6. Recompute basis & apply lateral grip
+    fx = Math.cos(this.localPred.angle);
+    fy = Math.sin(this.localPred.angle);
+    rx = -fy;
+    ry = fx;
 
-    // Boost pad prediction
+    const grip =
+      (this.localPred.isDrifting ? phys.driftLateralGrip : phys.lateralGrip) *
+      (onTrack ? 1 : 0.75);
+    lateralSpeed *= Math.exp(-grip * dt);
+
+    this.localPred.vx = fx * forwardSpeed + rx * lateralSpeed;
+    this.localPred.vy = fy * forwardSpeed + ry * lateralSpeed;
+    this.localPred.speed = forwardSpeed;
+    this.localPred.x += this.localPred.vx * dt;
+    this.localPred.y += this.localPred.vy * dt;
+
+    // 7. Boost pad prediction
     const vehicleRadius = 18;
     for (const pad of this.track.boostPads) {
       const dx = this.localPred.x - pad.x;
@@ -636,12 +714,14 @@ export class CarRaceGame {
           this.localPred.speed,
           phys.maxSpeed * phys.boostMultiplier
         );
+        this.localPred.vx = fx * this.localPred.speed + rx * lateralSpeed;
+        this.localPred.vy = fy * this.localPred.speed + ry * lateralSpeed;
         this.localPred.isBoosting = true;
         break;
       }
     }
 
-    // Outer barrier bounce + spark burst + camera shake
+    // 8. Outer barrier bounce + spark burst + camera shake
     const minBound = 24;
     const maxX = this.track.worldWidth - 24;
     const maxY = this.track.worldHeight - 24;
@@ -663,12 +743,14 @@ export class CarRaceGame {
     }
 
     if (hitBarrier && Math.abs(this.localPred.speed) > 90) {
-      this.localPred.speed *= 0.55;
+      this.localPred.speed *= 0.65;
+      this.localPred.vx *= 0.65;
+      this.localPred.vy *= 0.65;
       this.triggerImpact(this.localPred.x, this.localPred.y, 6);
     }
 
-    // Vehicle-to-vehicle collision sparks & local push
-    const minCarDist = 34;
+    // 9. Vehicle-to-vehicle collision sparks & local push
+    const minCarDist = 38;
     for (const [id, other] of this.serverVehicles.entries()) {
       if (id === this.room.sessionId) continue;
       const dx = this.localPred.x - other.x;
@@ -681,6 +763,8 @@ export class CarRaceGame {
         this.localPred.x += nx * overlap * 0.5;
         this.localPred.y += ny * overlap * 0.5;
         this.localPred.speed *= 0.88;
+        this.localPred.vx *= 0.88;
+        this.localPred.vy *= 0.88;
         this.triggerImpact(
           (this.localPred.x + other.x) * 0.5,
           (this.localPred.y + other.y) * 0.5,
@@ -689,16 +773,14 @@ export class CarRaceGame {
       }
     }
 
-    // Drift FX: Skid marks, dense tire smoke, and charge-colored sparks
+    // 10. Drift FX: Skid marks, dense tire smoke, and charge-colored sparks
     this.skidAccumulator += dt;
     if (this.localPred.isDrifting && this.skidAccumulator >= 0.025) {
       this.skidAccumulator = 0;
-      const cosA = Math.cos(this.localPred.angle);
-      const sinA = Math.sin(this.localPred.angle);
-      const rearX = this.localPred.x - cosA * 12;
-      const rearZ = this.localPred.y - sinA * 12;
-      const perpX = -sinA * 10;
-      const perpZ = cosA * 10;
+      const rearX = this.localPred.x - fx * 12;
+      const rearZ = this.localPred.y - fy * 12;
+      const perpX = rx * 10;
+      const perpZ = ry * 10;
 
       this.particles.emitSkidMark(
         rearX + perpX,
@@ -725,25 +807,27 @@ export class CarRaceGame {
       (this.localPred.isDrifting || Math.abs(input.steer) > 0 || !onTrack)
     ) {
       this.smokeAccumulator = 0;
-      const backX = this.localPred.x - Math.cos(this.localPred.angle) * 16;
-      const backZ = this.localPred.y - Math.sin(this.localPred.angle) * 16;
+      const backX = this.localPred.x - fx * 16;
+      const backZ = this.localPred.y - fy * 16;
       this.particles.emitSmoke(backX, 2, backZ, this.localPred.isDrifting);
     }
 
-    // Gentle reconciliation with authoritative server state
+    // 11. Gentle reconciliation with authoritative server state
     if (serverLocal) {
       const err = Math.hypot(
         serverLocal.x - this.localPred.x,
         serverLocal.y - this.localPred.y
       );
-      if (err > 120) {
+      if (err > 130) {
         this.localPred.x = serverLocal.x;
         this.localPred.y = serverLocal.y;
         this.localPred.angle = serverLocal.angle;
         this.localPred.speed = serverLocal.speed;
+        this.localPred.vx = Math.cos(serverLocal.angle) * serverLocal.speed;
+        this.localPred.vy = Math.sin(serverLocal.angle) * serverLocal.speed;
         this.localPred.boostFuel = serverLocal.boostFuel;
       } else {
-        const blend = 1 - Math.exp(-8 * dt);
+        const blend = 1 - Math.exp(-7.5 * dt);
         this.localPred.x = lerp(this.localPred.x, serverLocal.x, blend);
         this.localPred.y = lerp(this.localPred.y, serverLocal.y, blend);
         this.localPred.angle = lerpAngle(
@@ -768,21 +852,12 @@ export class CarRaceGame {
   private snapLocalToServer(): void {
     const serverLocal = this.serverVehicles.get(this.room.sessionId);
     if (!serverLocal) return;
-    this.localPred.initialized = true;
-    this.localPred.x = serverLocal.x;
-    this.localPred.y = serverLocal.y;
-    this.localPred.angle = serverLocal.angle;
-    this.localPred.speed = serverLocal.speed;
-    this.localPred.boostFuel = serverLocal.boostFuel;
-    this.localPred.isBoosting = false;
-    this.localPred.isDrifting = false;
-    this.localPred.driftCharge = 0;
-    this.localPred.miniTurboRemaining = 0;
+    this.initLocalPrediction(serverLocal);
   }
 
   private updateVisuals(input: Omit<PlayerInput, 'seq'>, dt: number): void {
     const remoteAlpha = 1 - Math.exp(-14 * dt);
-    const slipAlpha = 1 - Math.exp(-10 * dt);
+    const weightAlpha = 1 - Math.exp(-10 * dt);
 
     for (const [id, visual] of this.visuals.entries()) {
       const snap = this.serverVehicles.get(id);
@@ -793,6 +868,8 @@ export class CarRaceGame {
       let braking = false;
       let steerVisual = 0;
       let targetSlip = 0;
+      let targetPitch = 0;
+      let targetRoll = 0;
 
       if (visual.isLocal && this.localPred.initialized) {
         visual.renderX = this.localPred.x;
@@ -805,10 +882,26 @@ export class CarRaceGame {
           miniTurbo ||
           this.localPred.speed > this.physicsCfg.maxSpeed * 1.05;
         braking = input.brake;
-        steerVisual = -input.steer * 0.32;
-        if (this.localPred.isDrifting && input.steer !== 0) {
-          targetSlip = -input.steer * 0.38;
+        steerVisual = -this.localPred.steerSmoothed * 0.34;
+
+        if (this.localPred.isDrifting && this.localPred.steerSmoothed !== 0) {
+          targetSlip = -this.localPred.steerSmoothed * 0.38;
         }
+
+        // Realistic chassis weight transfer: pitch (accel squat / brake dive) & roll (corner lean)
+        const speedNorm = Math.min(
+          1,
+          Math.abs(this.localPred.speed) / this.physicsCfg.maxSpeed
+        );
+        targetPitch = THREE.MathUtils.clamp(
+          this.localPred.accelSignal * 0.055 + (boosting ? 0.03 : 0),
+          -0.07,
+          0.08
+        );
+        targetRoll =
+          this.localPred.steerSmoothed *
+          speedNorm *
+          (this.localPred.isDrifting ? 0.11 : 0.075);
       } else {
         visual.renderX = lerp(visual.renderX, snap.x, remoteAlpha);
         visual.renderZ = lerp(visual.renderZ, snap.y, remoteAlpha);
@@ -824,10 +917,19 @@ export class CarRaceGame {
         }
       }
 
-      visual.renderSlip = lerp(visual.renderSlip, targetSlip, slipAlpha);
+      visual.renderSlip = lerp(visual.renderSlip, targetSlip, weightAlpha);
+      visual.renderPitch = lerp(visual.renderPitch, targetPitch, weightAlpha);
+      visual.renderRoll = lerp(visual.renderRoll, targetRoll, weightAlpha);
+
       visual.mesh.root.position.set(visual.renderX, 0, visual.renderZ);
       visual.mesh.root.rotation.y = -visual.renderAngle;
-      visual.mesh.bodyPivot.rotation.y = visual.renderSlip;
+
+      // Apply drift slip + pitch + roll to bodyPivot
+      visual.mesh.bodyPivot.rotation.set(
+        visual.renderRoll,
+        visual.renderSlip,
+        visual.renderPitch
+      );
 
       // Spin wheels proportional to speed
       const wheelSpin = (visual.renderSpeed * dt) / 4.2;
@@ -870,36 +972,38 @@ export class CarRaceGame {
       this.localPred.miniTurboRemaining > 0 ||
       localVisual.renderSpeed > this.physicsCfg.maxSpeed * 1.05;
 
-    // Dynamic FOV punch when boosting
-    const targetFov = isBoosting ? 75 : 62;
+    const speedRatio = Math.min(
+      1.3,
+      Math.abs(localVisual.renderSpeed) / this.physicsCfg.maxSpeed
+    );
+
+    // Dynamic FOV widening (62 -> 82 deg) based on speed & nitro
+    const targetFov = 62 + speedRatio * 12 + (isBoosting ? 8 : 0);
     if (Math.abs(this.camera.fov - targetFov) > 0.1) {
       this.camera.fov = lerp(this.camera.fov, targetFov, 1 - Math.exp(-8 * dt));
       this.camera.updateProjectionMatrix();
     }
 
     // FOV-synced radial speed lines
-    const speedRatio = Math.max(
-      0,
-      (Math.abs(localVisual.renderSpeed) - this.physicsCfg.maxSpeed * 0.75) /
-        (this.physicsCfg.maxSpeed * 0.5)
-    );
+    const highSpeedFrac = Math.max(0, speedRatio - 0.68) / 0.5;
     const targetLinesOpacity = isBoosting
-      ? 0.55
-      : Math.min(0.35, speedRatio * 0.35);
+      ? 0.6
+      : Math.min(0.4, highSpeedFrac * 0.4);
     this.speedLinesMat.opacity = lerp(
       this.speedLinesMat.opacity,
       targetLinesOpacity,
       1 - Math.exp(-10 * dt)
     );
     if (this.speedLinesMat.opacity > 0.02) {
-      this.speedLines.rotation.z += dt * 0.6;
+      this.speedLines.rotation.z += dt * 0.65;
       const pulse = 0.92 + Math.sin(this.elapsedTime * 28) * 0.08;
       this.speedLines.scale.set(pulse, pulse, 1);
     }
 
-    const camDist = 110;
-    const camHeight = 52;
-    const lookAhead = 70;
+    // Dynamic chase camera pull-back at high speed & nitro
+    const camDist = 104 + speedRatio * 18 + (isBoosting ? 10 : 0);
+    const camHeight = 50 + speedRatio * 4;
+    const lookAhead = 72 + speedRatio * 16;
 
     const desiredPos = new THREE.Vector3(
       localVisual.renderX - fx * camDist,
@@ -985,7 +1089,8 @@ export class CarRaceGame {
       totalLaps: LAPS_TO_WIN,
       position: this.computeLocalPosition(),
       totalRacers: Math.max(1, this.serverVehicles.size),
-      speed: Math.round(speedPx * 0.45),
+      speed: speedToKmh(speedPx, 'car-race'),
+      gear: getGear(speedPx, this.physicsCfg.maxSpeed),
       boostFuel: Math.round(boostFuel),
       phase: this.phase,
       countdown: this.countdown,
@@ -993,7 +1098,7 @@ export class CarRaceGame {
       driftCharge
     };
 
-    const sig = `${hud.lap}|${hud.position}|${hud.totalRacers}|${hud.speed}|${hud.boostFuel}|${hud.phase}|${hud.countdown}|${hud.isDrifting ? 1 : 0}|${hud.driftCharge}`;
+    const sig = `${hud.lap}|${hud.position}|${hud.totalRacers}|${hud.speed}|${hud.gear}|${hud.boostFuel}|${hud.phase}|${hud.countdown}|${hud.isDrifting ? 1 : 0}|${hud.driftCharge}`;
     if (!force && sig === this.lastHudSignature) {
       return;
     }
