@@ -18,6 +18,11 @@ export interface VehiclePhysicsConfig {
   steerRampRate: number;
   lateralGrip: number;
   driftLateralGrip: number;
+  wheelbase: number;
+  aeroDragCoeff: number;
+  rollingResistance: number;
+  maxSteerAngleRad: number;
+  weightTransferCoeff: number;
   offTrackMultiplier: number;
   boostMultiplier: number;
   boostDrainPerSec: number;
@@ -40,6 +45,11 @@ export const VEHICLE_PHYSICS: Record<GameSlug, VehiclePhysicsConfig> = {
     steerRampRate: 4.0,
     lateralGrip: 8.5,
     driftLateralGrip: 2.2,
+    wheelbase: 28,
+    aeroDragCoeff: 0.0011,
+    rollingResistance: 26,
+    maxSteerAngleRad: 0.16,
+    weightTransferCoeff: 0.35,
     offTrackMultiplier: 0.55,
     boostMultiplier: 1.24,
     boostDrainPerSec: 35,
@@ -60,6 +70,11 @@ export const VEHICLE_PHYSICS: Record<GameSlug, VehiclePhysicsConfig> = {
     steerRampRate: 4.5,
     lateralGrip: 9.2,
     driftLateralGrip: 2.5,
+    wheelbase: 21,
+    aeroDragCoeff: 0.0009,
+    rollingResistance: 20,
+    maxSteerAngleRad: 0.13,
+    weightTransferCoeff: 0.42,
     offTrackMultiplier: 0.48,
     boostMultiplier: 1.26,
     boostDrainPerSec: 40,

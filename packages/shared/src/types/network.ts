@@ -4,7 +4,7 @@ export interface PlayerInput {
   seq: number;
   throttle: boolean;
   brake: boolean;
-  steer: -1 | 0 | 1;
+  steer: number;
   boost: boolean;
   drift?: boolean;
 }
@@ -43,6 +43,7 @@ export interface VehicleStateSnapshot {
   finished: boolean;
   finishTimeMs: number;
   vehicleColor: string;
+  lastProcessedSeq?: number;
   isDrifting?: boolean;
   driftCharge?: number;
 }

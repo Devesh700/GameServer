@@ -289,9 +289,12 @@ export abstract class BaseRaceRoom extends Room<RaceState> {
     }
 
     const raw = payload as Record<string, unknown>;
-    const seq = typeof raw.seq === 'number' && Number.isFinite(raw.seq) ? Math.max(0, Math.floor(raw.seq)) : runtime.latestInput.seq;
+    const seq =
+      typeof raw.seq === 'number' && Number.isFinite(raw.seq)
+        ? Math.max(0, Math.floor(raw.seq))
+        : runtime.latestInput.seq;
     const rawSteer = typeof raw.steer === 'number' && Number.isFinite(raw.steer) ? raw.steer : 0;
-    const steer: -1 | 0 | 1 = rawSteer < -0.5 ? -1 : rawSteer > 0.5 ? 1 : 0;
+    const steer = Math.max(-1, Math.min(1, rawSteer));
 
     runtime.latestInput = {
       seq,
@@ -702,11 +705,11 @@ export abstract class BaseRaceRoom extends Room<RaceState> {
     let forwardSpeed = kin.vx * fx + kin.vy * fy;
     let lateralSpeed = kin.vx * rx + kin.vy * ry;
 
-    const wantsDrift = Boolean(input.drift) || (input.brake && input.steer !== 0);
+    const wantsDrift = Boolean(input.drift) || (input.brake && Math.abs(input.steer) > 0.15);
     const canDrift =
       wantsDrift &&
       forwardSpeed >= phys.maxSpeed * 0.35 &&
-      (input.steer !== 0 || vehicle.isDrifting);
+      (Math.abs(input.steer) > 0.15 || vehicle.isDrifting);
 
     if (canDrift) {
       vehicle.isDrifting = true;
@@ -744,9 +747,14 @@ export abstract class BaseRaceRoom extends Room<RaceState> {
     const driftSpeedMult = vehicle.isDrifting && boostMult === 1 ? phys.driftSpeedRetention : 1;
     const effectiveMaxSpeed = phys.maxSpeed * surfaceMult * boostMult * driftSpeedMult;
 
-    // Torque curve: punchy low-end acceleration, smooth high-speed build-up
+    // Torque curve + aerodynamic drag (k * v^2) + rolling resistance
     const speedFactor = Math.min(1, Math.abs(forwardSpeed) / Math.max(1, effectiveMaxSpeed));
     const torqueScale = 1.25 - 0.55 * speedFactor;
+    const aeroDrag = phys.aeroDragCoeff * forwardSpeed * Math.abs(forwardSpeed);
+    const rollingRes =
+      Math.abs(forwardSpeed) > 1
+        ? Math.sign(forwardSpeed) * phys.rollingResistance * (onTrack ? 1 : 2.2)
+        : 0;
 
     if (vehicle.isDrifting) {
       const targetDriftSpeed = phys.maxSpeed * surfaceMult * phys.driftSpeedRetention;
@@ -756,18 +764,19 @@ export abstract class BaseRaceRoom extends Room<RaceState> {
         forwardSpeed = Math.max(effectiveMaxSpeed, forwardSpeed - phys.friction * 0.7 * dt);
       }
     } else if (input.throttle) {
-      forwardSpeed += phys.acceleration * boostMult * torqueScale * dt;
+      forwardSpeed += (phys.acceleration * boostMult * torqueScale - aeroDrag * 0.35 - rollingRes * 0.25) * dt;
     } else if (input.brake) {
       if (forwardSpeed > 0) {
-        forwardSpeed -= phys.brakeDeceleration * dt;
+        forwardSpeed -= (phys.brakeDeceleration + aeroDrag + rollingRes) * dt;
       } else {
         forwardSpeed -= phys.acceleration * 0.6 * dt;
       }
     } else {
+      const totalCoastDecel = aeroDrag + rollingRes;
       if (forwardSpeed > 0) {
-        forwardSpeed = Math.max(0, forwardSpeed - phys.friction * dt);
+        forwardSpeed = Math.max(0, forwardSpeed - totalCoastDecel * dt);
       } else if (forwardSpeed < 0) {
-        forwardSpeed = Math.min(0, forwardSpeed + phys.friction * dt);
+        forwardSpeed = Math.min(0, forwardSpeed - totalCoastDecel * dt);
       }
     }
 
@@ -777,32 +786,34 @@ export abstract class BaseRaceRoom extends Room<RaceState> {
 
     forwardSpeed = Math.max(-phys.reverseMaxSpeed, Math.min(effectiveMaxSpeed, forwardSpeed));
 
-    // Speed-sensitive turn rate (zero turn when stopped, ~25% high-speed understeer unless drifting)
-    const speedRatio = Math.min(1, Math.abs(forwardSpeed) / 75);
+    // Bicycle / Ackermann steering (v * tan(delta) / wheelbase) with high-speed understeer
     const highSpeedUndersteer = vehicle.isDrifting
       ? 1
       : 1 - 0.25 * Math.min(1, Math.abs(forwardSpeed) / phys.maxSpeed);
-    const turnDir = forwardSpeed >= -5 ? 1 : -1;
     const turnMult = vehicle.isDrifting ? phys.driftTurnMultiplier : 1;
-    vehicle.angle = normalizeAngle(
-      vehicle.angle +
-        kin.steerSmoothed *
-          phys.turnRateRad *
-          turnMult *
-          speedRatio *
-          highSpeedUndersteer *
-          turnDir *
-          dt
-    );
+    const steerAngle = kin.steerSmoothed * phys.maxSteerAngleRad * turnMult * highSpeedUndersteer;
+    const angularVel = (forwardSpeed * Math.tan(steerAngle)) / phys.wheelbase;
+    vehicle.angle = normalizeAngle(vehicle.angle + angularVel * dt);
 
-    // Recompute basis after turning & apply lateral grip (high normal grip, lower drift grip)
+    // Recompute basis after turning & apply centrifugal load transfer + tire slip
     fx = Math.cos(vehicle.angle);
     fy = Math.sin(vehicle.angle);
     rx = -fy;
     ry = fx;
 
-    const grip = (vehicle.isDrifting ? phys.driftLateralGrip : phys.lateralGrip) * (onTrack ? 1 : 0.75);
+    const centrifugalAccel = Math.abs(forwardSpeed * angularVel);
+    const slipLoadFactor = 1 / (1 + centrifugalAccel * phys.weightTransferCoeff * 0.0012);
+    const grip =
+      (vehicle.isDrifting ? phys.driftLateralGrip : phys.lateralGrip) *
+      (onTrack ? 1 : 0.75) *
+      slipLoadFactor;
     lateralSpeed *= Math.exp(-grip * dt);
+
+    // Tire slip scrubs a small amount of forward speed
+    const slipDrag = Math.abs(lateralSpeed) * 0.28 * dt;
+    if (forwardSpeed > slipDrag) {
+      forwardSpeed -= slipDrag;
+    }
 
     kin.vx = fx * forwardSpeed + rx * lateralSpeed;
     kin.vy = fy * forwardSpeed + ry * lateralSpeed;
