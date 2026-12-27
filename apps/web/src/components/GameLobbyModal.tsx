@@ -161,9 +161,10 @@ export function GameLobbyModal({ game, onClose }: GameLobbyModalProps) {
             <Flag className="h-3.5 w-3.5 text-amber-400" />
             Race Mode
           </p>
-          <div className="mt-2 grid gap-2 sm:grid-cols-3">
+          <div className="mt-2 grid gap-2 sm:grid-cols-2">
             {MODE_CATALOG.map((modeItem) => {
               const active = selectedMode === modeItem.id;
+              const isFreeRoam = modeItem.id === 'free-roam';
               return (
                 <button
                   key={modeItem.id}
@@ -171,15 +172,23 @@ export function GameLobbyModal({ game, onClose }: GameLobbyModalProps) {
                   onClick={() => setSelectedMode(modeItem.id)}
                   className={`flex flex-col items-start rounded-xl border p-3 text-left transition ${
                     active
-                      ? 'border-blue-500 bg-blue-500/10 text-white'
+                      ? isFreeRoam
+                        ? 'border-emerald-400 bg-emerald-500/10 text-white'
+                        : 'border-blue-500 bg-blue-500/10 text-white'
                       : 'border-slate-800 bg-slate-950 text-slate-300 hover:border-slate-700'
                   }`}
                 >
-                  <div className="flex w-full items-center justify-between">
+                  <div className="flex w-full items-center justify-between gap-2">
                     <span className="text-xs font-bold">{modeItem.name}</span>
-                    <span className="text-[10px] font-semibold text-blue-300">
-                      {modeItem.laps} {modeItem.laps === 1 ? 'Lap' : 'Laps'}
-                    </span>
+                    {isFreeRoam ? (
+                      <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider text-emerald-300">
+                        Offline • No Server
+                      </span>
+                    ) : (
+                      <span className="text-[10px] font-semibold text-blue-300">
+                        {modeItem.laps} {modeItem.laps === 1 ? 'Lap' : 'Laps'}
+                      </span>
+                    )}
                   </div>
                   <span className="mt-1 text-[11px] leading-snug text-slate-400">
                     {modeItem.description}
@@ -232,14 +241,18 @@ export function GameLobbyModal({ game, onClose }: GameLobbyModalProps) {
               <Zap className="h-5 w-5 text-amber-300" />
               <div>
                 <p className="font-bold">
-                  {selectedMode === 'time-trial'
-                    ? 'Start Time Trial'
-                    : 'Quick Match'}
+                  {selectedMode === 'free-roam'
+                    ? 'Launch Free Roam (Offline)'
+                    : selectedMode === 'time-trial'
+                      ? 'Start Time Trial'
+                      : 'Quick Match'}
                 </p>
                 <p className="text-xs text-blue-100/80">
-                  {selectedMode === 'time-trial'
-                    ? 'Launch solo hotlap immediately'
-                    : 'Auto-join an open race (bots fill empty seats)'}
+                  {selectedMode === 'free-roam'
+                    ? 'Play immediately with AI traffic — no server required'
+                    : selectedMode === 'time-trial'
+                      ? 'Launch solo hotlap immediately'
+                      : 'Auto-join an open race (bots fill empty seats)'}
                 </p>
               </div>
             </div>
@@ -248,7 +261,7 @@ export function GameLobbyModal({ game, onClose }: GameLobbyModalProps) {
         </div>
 
         {/* Private Room */}
-        {selectedMode !== 'time-trial' && (
+        {selectedMode !== 'time-trial' && selectedMode !== 'free-roam' && (
           <div className="mt-4 rounded-xl border border-slate-800 bg-slate-950/70 p-4">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2 text-sm font-semibold text-white">

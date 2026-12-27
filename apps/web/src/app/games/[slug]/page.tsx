@@ -93,6 +93,7 @@ function GameRoomContent() {
   const modeInfo =
     MODE_CATALOG.find((m) => m.id === rawRaceMode) ?? MODE_CATALOG[0];
   const raceMode = modeInfo.id;
+  const isOfflineFreeRoam = raceMode === 'free-roam';
 
   const [statusMessage, setStatusMessage] = useState<string>(
     'Connecting to game server...'
@@ -131,6 +132,18 @@ function GameRoomContent() {
 
   useEffect(() => {
     if (!game) return;
+
+    if (isOfflineFreeRoam) {
+      roomRef.current = null;
+      setErrorMessage(null);
+      setRaceResults(null);
+      setIsReady(false);
+      setPhase('racing');
+      setConnectionState('connected');
+      setConnectedRoomKey(`free-roam-${slug}-${mapId}`);
+      setStatusMessage('Offline Free Roam');
+      return;
+    }
 
     const controller = new AbortController();
     let activeRoom: Room | null = null;
@@ -233,12 +246,12 @@ function GameRoomContent() {
       }
       roomRef.current = null;
     };
-  }, [game, slug, mode, roomCode, mapId, raceMode, retryToken]);
+  }, [game, slug, mode, roomCode, mapId, raceMode, isOfflineFreeRoam, retryToken]);
 
   const handleCanvasMount = useCallback(
     (container: HTMLDivElement) => {
       const room = roomRef.current;
-      if (!room) return;
+      if (!room && !isOfflineFreeRoam) return;
 
       let destroyed = false;
       let cleanupGame: (() => void) | undefined;
@@ -266,7 +279,7 @@ function GameRoomContent() {
           if (destroyed) return;
           cleanupGame = mountCarRace({
             container,
-            room,
+            room: isOfflineFreeRoam ? null : room,
             mapId,
             mode: raceMode,
             touchInputRef,
@@ -277,7 +290,7 @@ function GameRoomContent() {
           if (destroyed) return;
           cleanupGame = mountMotorRaceGame({
             container,
-            room,
+            room: isOfflineFreeRoam ? null : room,
             mapId,
             mode: raceMode,
             touchInputRef,
@@ -291,7 +304,7 @@ function GameRoomContent() {
         cleanupGame?.();
       };
     },
-    [slug, mapId, raceMode]
+    [slug, mapId, raceMode, isOfflineFreeRoam]
   );
 
   function handleToggleReady() {
@@ -373,39 +386,47 @@ function GameRoomContent() {
         </div>
 
         <div className="flex items-center gap-3">
-          <span className="hidden items-center gap-1.5 rounded-full border border-slate-800 bg-slate-900 px-2.5 py-1 text-xs text-slate-300 sm:inline-flex">
-            <Users className="h-3.5 w-3.5 text-blue-400" />
-            {players.length}/{game.maxPlayers}
-          </span>
-
-          <span className="rounded-full border border-slate-800 bg-slate-900 px-2.5 py-1 text-xs font-medium uppercase tracking-wider text-slate-300">
-            {phase}
-          </span>
-
-          {connectionState === 'connected' ? (
-            <span className="inline-flex items-center gap-1 text-xs text-emerald-400">
-              <Wifi className="h-3.5 w-3.5" />
-              Live
+          {isOfflineFreeRoam ? (
+            <span className="rounded-full border border-emerald-500/40 bg-emerald-500/15 px-3 py-1 text-[11px] font-extrabold uppercase tracking-wider text-emerald-300">
+              OFFLINE FREE ROAM
             </span>
           ) : (
-            <span className="inline-flex items-center gap-1 text-xs text-amber-400">
-              <WifiOff className="h-3.5 w-3.5" />
-              Offline
-            </span>
-          )}
+            <>
+              <span className="hidden items-center gap-1.5 rounded-full border border-slate-800 bg-slate-900 px-2.5 py-1 text-xs text-slate-300 sm:inline-flex">
+                <Users className="h-3.5 w-3.5 text-blue-400" />
+                {players.length}/{game.maxPlayers}
+              </span>
 
-          {connectionState === 'connected' && phase === 'waiting' && (
-            <button
-              type="button"
-              onClick={handleToggleReady}
-              className={`rounded-lg px-3 py-1.5 text-xs font-bold transition ${
-                isReady
-                  ? 'bg-emerald-600 text-white'
-                  : 'bg-blue-600 text-white hover:bg-blue-500'
-              }`}
-            >
-              {isReady ? 'Ready!' : 'Ready Up'}
-            </button>
+              <span className="rounded-full border border-slate-800 bg-slate-900 px-2.5 py-1 text-xs font-medium uppercase tracking-wider text-slate-300">
+                {phase}
+              </span>
+
+              {connectionState === 'connected' ? (
+                <span className="inline-flex items-center gap-1 text-xs text-emerald-400">
+                  <Wifi className="h-3.5 w-3.5" />
+                  Live
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1 text-xs text-amber-400">
+                  <WifiOff className="h-3.5 w-3.5" />
+                  Offline
+                </span>
+              )}
+
+              {connectionState === 'connected' && phase === 'waiting' && (
+                <button
+                  type="button"
+                  onClick={handleToggleReady}
+                  className={`rounded-lg px-3 py-1.5 text-xs font-bold transition ${
+                    isReady
+                      ? 'bg-emerald-600 text-white'
+                      : 'bg-blue-600 text-white hover:bg-blue-500'
+                  }`}
+                >
+                  {isReady ? 'Ready!' : 'Ready Up'}
+                </button>
+              )}
+            </>
           )}
         </div>
       </header>
@@ -421,41 +442,56 @@ function GameRoomContent() {
         {/* Asphalt-Style Racing HUD */}
         {connectionState === 'connected' && (
           <>
-            {/* Top-Left: Angled Position + Lap + Progress Bar */}
+            {/* Top-Left: Angled Position + Lap + Progress Bar (or Free Roam Badge) */}
             <div className="pointer-events-none absolute left-3 top-3 z-10 flex flex-col gap-1.5 sm:left-5 sm:top-4">
-              <div className="flex -skew-x-12 items-center gap-3 rounded-xl border border-slate-700/80 bg-slate-950/80 px-4 py-2 shadow-xl backdrop-blur-md">
-                <div className="skew-x-12">
-                  <p className="text-[9px] font-black uppercase tracking-widest text-cyan-400">
-                    Pos
-                  </p>
-                  <p className="text-xl font-black leading-none text-white">
-                    {formatOrdinal(hud.position)}
-                    <span className="ml-0.5 text-xs font-bold text-slate-400">
-                      /{hud.totalRacers}
-                    </span>
-                  </p>
+              {isOfflineFreeRoam ? (
+                <div className="flex -skew-x-12 items-center gap-2.5 rounded-xl border border-emerald-500/40 bg-slate-950/80 px-4 py-2 shadow-xl backdrop-blur-md">
+                  <div className="skew-x-12">
+                    <p className="text-[9px] font-black uppercase tracking-widest text-emerald-400">
+                      Offline Mode
+                    </p>
+                    <p className="text-sm font-black uppercase tracking-wider text-white">
+                      Free Roam • {mapInfo.name}
+                    </p>
+                  </div>
                 </div>
-                <div className="h-8 w-px bg-slate-700/80" />
-                <div className="skew-x-12">
-                  <p className="text-[9px] font-black uppercase tracking-widest text-amber-400">
-                    Lap
-                  </p>
-                  <p className="text-xl font-black leading-none text-white">
-                    {Math.min(hud.lap, hud.totalLaps)}
-                    <span className="ml-0.5 text-xs font-bold text-slate-400">
-                      /{hud.totalLaps}
-                    </span>
-                  </p>
-                </div>
-              </div>
-              <div className="h-1.5 w-44 -skew-x-12 overflow-hidden rounded-full bg-slate-900/90 p-0.5 ring-1 ring-slate-700/70">
-                <div
-                  className="h-full rounded-full bg-gradient-to-r from-cyan-400 via-blue-500 to-fuchsia-500 transition-all duration-200"
-                  style={{
-                    width: `${Math.max(8, Math.min(100, (Math.min(hud.lap, hud.totalLaps) / Math.max(1, hud.totalLaps)) * 100))}%`
-                  }}
-                />
-              </div>
+              ) : (
+                <>
+                  <div className="flex -skew-x-12 items-center gap-3 rounded-xl border border-slate-700/80 bg-slate-950/80 px-4 py-2 shadow-xl backdrop-blur-md">
+                    <div className="skew-x-12">
+                      <p className="text-[9px] font-black uppercase tracking-widest text-cyan-400">
+                        Pos
+                      </p>
+                      <p className="text-xl font-black leading-none text-white">
+                        {formatOrdinal(hud.position)}
+                        <span className="ml-0.5 text-xs font-bold text-slate-400">
+                          /{hud.totalRacers}
+                        </span>
+                      </p>
+                    </div>
+                    <div className="h-8 w-px bg-slate-700/80" />
+                    <div className="skew-x-12">
+                      <p className="text-[9px] font-black uppercase tracking-widest text-amber-400">
+                        Lap
+                      </p>
+                      <p className="text-xl font-black leading-none text-white">
+                        {Math.min(hud.lap, hud.totalLaps)}
+                        <span className="ml-0.5 text-xs font-bold text-slate-400">
+                          /{hud.totalLaps}
+                        </span>
+                      </p>
+                    </div>
+                  </div>
+                  <div className="h-1.5 w-44 -skew-x-12 overflow-hidden rounded-full bg-slate-900/90 p-0.5 ring-1 ring-slate-700/70">
+                    <div
+                      className="h-full rounded-full bg-gradient-to-r from-cyan-400 via-blue-500 to-fuchsia-500 transition-all duration-200"
+                      style={{
+                        width: `${Math.max(8, Math.min(100, (Math.min(hud.lap, hud.totalLaps) / Math.max(1, hud.totalLaps)) * 100))}%`
+                      }}
+                    />
+                  </div>
+                </>
+              )}
             </div>
 
             {/* Top-Center: Segmented Asphalt Nitro Bar + Drift Callout */}
