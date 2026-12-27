@@ -2,6 +2,14 @@ import type { Room } from 'colyseus.js';
 import type { GameMode, MapId, RaceFinishedEvent, RoomPhase } from '@gamehub/shared';
 import type { TouchInputState } from '@/components/TouchControls';
 
+export type MotorRaceCameraMode = 'chase' | 'cockpit' | 'bumper' | 'overhead';
+
+export interface MotorRaceController {
+  cycleCamera: () => MotorRaceCameraMode;
+  setCameraMode: (mode: MotorRaceCameraMode) => void;
+  resetCameraOrbit: () => void;
+}
+
 export interface MotorRaceHudState {
   lap: number;
   totalLaps: number;
@@ -15,6 +23,7 @@ export interface MotorRaceHudState {
   elapsedMs: number;
   isDrifting?: boolean;
   driftCharge?: number;
+  cameraMode?: MotorRaceCameraMode;
 }
 
 export interface MotorRaceCallbacks {
@@ -27,6 +36,7 @@ export interface MotorRaceCallbacks {
     lapTimeMs: number;
   }) => void;
   onRaceFinished?: (event: RaceFinishedEvent) => void;
+  onCameraModeChange?: (mode: MotorRaceCameraMode) => void;
 }
 
 export interface MountMotorRaceOptions {
@@ -36,6 +46,7 @@ export interface MountMotorRaceOptions {
   mode?: GameMode;
   touchInputRef?: { current: TouchInputState };
   callbacks?: MotorRaceCallbacks;
+  onReady?: (controller: MotorRaceController) => void;
 }
 
 export interface HighwayObstacle {

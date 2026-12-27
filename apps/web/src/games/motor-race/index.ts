@@ -1,6 +1,8 @@
 import { MotorRaceEngine } from './MotorRaceEngine';
 import type {
   MotorRaceCallbacks,
+  MotorRaceCameraMode,
+  MotorRaceController,
   MotorRaceHudState,
   MountMotorRaceOptions
 } from './types';
@@ -8,6 +10,8 @@ import type {
 export {
   MotorRaceEngine,
   type MotorRaceCallbacks,
+  type MotorRaceCameraMode,
+  type MotorRaceController,
   type MotorRaceHudState,
   type MountMotorRaceOptions
 };
@@ -20,6 +24,11 @@ export function mountMotorRaceGame(
   options: MountMotorRaceOptions
 ): () => void {
   const engine = new MotorRaceEngine(options);
+  options.onReady?.({
+    cycleCamera: () => engine.cycleCamera(),
+    setCameraMode: (mode) => engine.setCameraMode(mode),
+    resetCameraOrbit: () => engine.resetCameraOrbit()
+  });
   return () => {
     engine.dispose();
   };

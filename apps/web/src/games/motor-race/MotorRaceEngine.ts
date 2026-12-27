@@ -23,6 +23,7 @@ import { buildMotorTrack3D, type Track3DHandle } from './track3d';
 import {
   HIGHWAY_OBSTACLES,
   type MotorRaceCallbacks,
+  type MotorRaceCameraMode,
   type MountMotorRaceOptions
 } from './types';
 
@@ -61,9 +62,15 @@ interface RacerRuntime {
 
 const PHYSICS = VEHICLE_PHYSICS['motor-race'];
 const HUD_EMIT_INTERVAL_MS = 100;
-const INPUT_SEND_INTERVAL_MS = 40;
-const MIN_INPUT_INTERVAL_MS = 20;
+const INPUT_SEND_INTERVAL_MS = 33;
+const MIN_INPUT_INTERVAL_MS = 18;
 const LOCAL_FREE_ROAM_ID = 'local-player';
+const CAMERA_MODES: MotorRaceCameraMode[] = [
+  'chase',
+  'cockpit',
+  'bumper',
+  'overhead'
+];
 
 const TRAFFIC_COLORS = [
   '#ef4444',
@@ -145,12 +152,21 @@ export class MotorRaceEngine {
 
   private racers = new Map<string, RacerRuntime>();
   private pressedKeys = new Set<string>();
+  private pendingInputs: PlayerInput[] = [];
   private unsubscribeCallbacks: Array<() => void> = [];
 
   private phase: RoomPhase = 'waiting';
   private countdown = 0;
   private elapsedMs = 0;
   private totalLaps: number;
+
+  private cameraMode: MotorRaceCameraMode = 'chase';
+  private orbitYaw = 0;
+  private orbitPitch = 0;
+  private isDraggingOrbit = false;
+  private lastPointerX = 0;
+  private lastPointerY = 0;
+  private lastOrbitInteractAt = 0;
 
   private rafId = 0;
   private lastFrameMs = 0;
@@ -191,12 +207,11 @@ export class MotorRaceEngine {
     const width = Math.max(320, this.container.clientWidth || 960);
     const height = Math.max(240, this.container.clientHeight || 600);
 
-    // Moonlit twilight/night atmosphere so headlights, taillights & clouds shine
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0x0b1322);
     this.scene.fog = new THREE.FogExp2(0x0d172a, 0.00044);
 
-    this.camera = new THREE.PerspectiveCamera(60, width / height, 1, 3600);
+    this.camera = new THREE.PerspectiveCamera(60, width / height, 0.5, 3600);
 
     this.renderer = new THREE.WebGLRenderer({
       antialias: true,
@@ -208,20 +223,18 @@ export class MotorRaceEngine {
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     this.renderer.setSize(width, height);
+    this.renderer.domElement.style.touchAction = 'none';
     this.container.appendChild(this.renderer.domElement);
 
-    // Procedural PMREM environment reflections
     this.envRT = createEnvironmentMap(this.renderer, this.mapId);
     this.scene.environment = this.envRT.texture;
 
-    // Custom GLSL raymarched cloud sky dome
     this.skyDome = createSkyDome();
     this.scene.add(this.skyDome.mesh);
 
     const hemi = new THREE.HemisphereLight(0x4f71a6, 0x161b24, 0.85);
     this.scene.add(hemi);
 
-    // Silver-blue moonlight directional light with soft shadows
     this.dirLight = new THREE.DirectionalLight(0xc9ddff, 1.55);
     this.dirLight.position.set(850, 240, 320);
     this.dirLight.castShadow = true;
@@ -248,6 +261,13 @@ export class MotorRaceEngine {
     window.addEventListener('keydown', this.handleKeyDown);
     window.addEventListener('keyup', this.handleKeyUp);
 
+    const canvas = this.renderer.domElement;
+    canvas.addEventListener('pointerdown', this.handlePointerDown);
+    window.addEventListener('pointermove', this.handlePointerMove);
+    window.addEventListener('pointerup', this.handlePointerUp);
+    window.addEventListener('pointercancel', this.handlePointerUp);
+    canvas.addEventListener('dblclick', this.handleDoubleClick);
+
     if (this.room) {
       this.bindRoomEvents();
       this.syncFromRoomState(rawState);
@@ -258,6 +278,50 @@ export class MotorRaceEngine {
     this.lastFrameMs = performance.now();
     this.rafId = requestAnimationFrame(this.loop);
   }
+
+  cycleCamera(): MotorRaceCameraMode {
+    const idx = CAMERA_MODES.indexOf(this.cameraMode);
+    const next = CAMERA_MODES[(idx + 1) % CAMERA_MODES.length];
+    this.setCameraMode(next);
+    return next;
+  }
+
+  setCameraMode(mode: MotorRaceCameraMode): void {
+    this.cameraMode = mode;
+    this.callbacks?.onCameraModeChange?.(mode);
+  }
+
+  resetCameraOrbit(): void {
+    this.orbitYaw = 0;
+    this.orbitPitch = 0;
+  }
+
+  private handlePointerDown = (e: PointerEvent): void => {
+    this.isDraggingOrbit = true;
+    this.lastPointerX = e.clientX;
+    this.lastPointerY = e.clientY;
+    this.lastOrbitInteractAt = performance.now();
+  };
+
+  private handlePointerMove = (e: PointerEvent): void => {
+    if (!this.isDraggingOrbit) return;
+    const dx = e.clientX - this.lastPointerX;
+    const dy = e.clientY - this.lastPointerY;
+    this.lastPointerX = e.clientX;
+    this.lastPointerY = e.clientY;
+
+    this.orbitYaw = clamp(this.orbitYaw - dx * 0.0065, -Math.PI, Math.PI);
+    this.orbitPitch = clamp(this.orbitPitch + dy * 0.005, -0.25, 0.72);
+    this.lastOrbitInteractAt = performance.now();
+  };
+
+  private handlePointerUp = (): void => {
+    this.isDraggingOrbit = false;
+  };
+
+  private handleDoubleClick = (): void => {
+    this.resetCameraOrbit();
+  };
 
   private initOfflineFreeRoam(): void {
     this.phase = 'racing';
@@ -300,7 +364,6 @@ export class MotorRaceEngine {
       finishTimeMs: 0
     });
 
-    // Spawn 7 AI traffic bikes roaming the selected map
     const wps = this.track.waypoints;
     const trafficCount = 7;
     for (let i = 0; i < trafficCount; i++) {
@@ -384,6 +447,11 @@ export class MotorRaceEngine {
   }
 
   private handleKeyDown = (e: KeyboardEvent): void => {
+    if (!e.repeat && e.code === 'KeyC') {
+      this.cycleCamera();
+    } else if (!e.repeat && e.code === 'KeyR') {
+      this.resetCameraOrbit();
+    }
     this.pressedKeys.add(e.code);
   };
 
@@ -508,6 +576,12 @@ export class MotorRaceEngine {
       racer.finishTimeMs = Number(snap.finishTimeMs ?? 0);
 
       if (racer.isLocal) {
+        // Prune acknowledged inputs from buffer using server lastProcessedSeq
+        const ackSeq = Number(snap.lastProcessedSeq ?? 0);
+        if (ackSeq > 0 && this.pendingInputs.length > 0) {
+          this.pendingInputs = this.pendingInputs.filter((p) => p.seq > ackSeq);
+        }
+
         if (this.phase !== 'racing' || racer.finished) {
           racer.x = racer.targetX;
           racer.y = racer.targetY;
@@ -518,19 +592,21 @@ export class MotorRaceEngine {
           racer.isDrifting = racer.targetDrifting;
           racer.driftCharge = racer.targetDriftCharge;
         } else {
+          // Lag-free reconciliation: never snap steering/heading on slow connections.
+          // Only gently blend position if error grows, and hard-snap only on extreme desync.
           const err = Math.hypot(racer.targetX - racer.x, racer.targetY - racer.y);
-          if (err > 95) {
+          if (err > 240) {
             racer.x = racer.targetX;
             racer.y = racer.targetY;
             racer.angle = racer.targetAngle;
             racer.speed = racer.targetSpeed;
             racer.vx = Math.cos(racer.angle) * racer.speed;
             racer.vy = Math.sin(racer.angle) * racer.speed;
-          } else {
-            racer.x = lerp(racer.x, racer.targetX, 0.16);
-            racer.y = lerp(racer.y, racer.targetY, 0.16);
-            racer.angle = lerpAngle(racer.angle, racer.targetAngle, 0.2);
-            racer.speed = lerp(racer.speed, racer.targetSpeed, 0.22);
+          } else if (err > 18) {
+            const blend = this.pendingInputs.length > 4 ? 0.045 : 0.09;
+            racer.x = lerp(racer.x, racer.targetX, blend);
+            racer.y = lerp(racer.y, racer.targetY, blend);
+            racer.angle = lerpAngle(racer.angle, racer.targetAngle, blend * 0.6);
           }
         }
       }
@@ -559,10 +635,13 @@ export class MotorRaceEngine {
     const keyDrift =
       this.pressedKeys.has('ShiftLeft') || this.pressedKeys.has('ShiftRight');
 
-    let steer: -1 | 0 | 1 = 0;
+    // Continuous analog steer (-1..1) from keyboard or circular TouchControls wheel
+    let steer = 0;
     if (keyLeft && !keyRight) steer = -1;
     else if (keyRight && !keyLeft) steer = 1;
-    else if (touch && touch.steer !== 0) steer = touch.steer;
+    else if (touch && Math.abs(touch.steer) > 0.02) {
+      steer = clamp(touch.steer, -1, 1);
+    }
 
     return {
       throttle: keyThrottle || Boolean(touch?.throttle),
@@ -578,7 +657,8 @@ export class MotorRaceEngine {
     input: Omit<PlayerInput, 'seq'>
   ): void {
     if (!this.room) return;
-    const signature = `${input.throttle ? 1 : 0}${input.brake ? 1 : 0}${input.steer}${input.boost ? 1 : 0}${input.drift ? 1 : 0}`;
+    const steerSig = Math.round(input.steer * 20);
+    const signature = `${input.throttle ? 1 : 0}${input.brake ? 1 : 0}${steerSig}${input.boost ? 1 : 0}${input.drift ? 1 : 0}`;
     const changed = signature !== this.lastSentSignature;
     const elapsed = time - this.lastInputSentAt;
 
@@ -589,10 +669,15 @@ export class MotorRaceEngine {
     this.lastSentSignature = signature;
     this.inputSeq += 1;
 
-    this.room.send('input', {
+    const packet: PlayerInput = {
       seq: this.inputSeq,
       ...input
-    } satisfies PlayerInput);
+    };
+    this.pendingInputs.push(packet);
+    if (this.pendingInputs.length > 120) {
+      this.pendingInputs.shift();
+    }
+    this.room.send('input', packet);
   }
 
   private loop = (now: number): void => {
@@ -612,7 +697,7 @@ export class MotorRaceEngine {
     this.track3d.update(now / 1000);
     this.updateRacers(dt, now, input);
     this.particles.update(dt);
-    this.updateChaseCamera(dt, now);
+    this.updateCamera(dt, now);
     this.skyDome.update(now / 1000, this.camera.position);
     this.emitHudIfNeeded(now);
 
@@ -637,7 +722,7 @@ export class MotorRaceEngine {
 
     const targetAngle = Math.atan2(dy, dx);
     const diff = normalizeAngle(targetAngle - racer.angle);
-    const steer: -1 | 0 | 1 = diff < -0.12 ? -1 : diff > 0.12 ? 1 : 0;
+    const steer = clamp(diff * 2.2, -1, 1);
     const shouldBrake =
       Math.abs(diff) > 1.2 && racer.speed > PHYSICS.maxSpeed * 0.6;
 
@@ -672,7 +757,7 @@ export class MotorRaceEngine {
         const prevSpeed = racer.speed;
         this.stepBikeKinematics(racer, localInput, dt, now, true);
 
-        const speedScale = Math.min(1, Math.abs(racer.speed) / 200);
+        const speedScale = Math.min(1, Math.abs(racer.speed) / 180);
         targetLean = racer.steerSmoothed * speedScale;
         isBraking = localInput.brake && !racer.isDrifting;
         racer.isBoosting =
@@ -686,13 +771,12 @@ export class MotorRaceEngine {
         } else if (isBraking && racer.speed > 40) {
           targetPitch = -0.12;
         } else {
-          targetPitch = clamp(accelDelta * 0.00022, -0.1, 0.1);
+          targetPitch = clamp(accelDelta * 0.00024, -0.1, 0.1);
         }
       } else if (!this.room && racer.isBot) {
-        // Offline Free Roam AI traffic
         const aiInput = this.computeOfflineTrafficInput(racer);
         this.stepBikeKinematics(racer, aiInput, dt, now, false);
-        const speedScale = Math.min(1, Math.abs(racer.speed) / 200);
+        const speedScale = Math.min(1, Math.abs(racer.speed) / 180);
         targetLean = racer.steerSmoothed * speedScale;
         isBraking = aiInput.brake;
         racer.isBoosting = false;
@@ -712,7 +796,7 @@ export class MotorRaceEngine {
         targetPitch = clamp((racer.speed - prevSpeed) * 0.001, -0.09, 0.1);
       }
 
-      const maxLeanRad = racer.isDrifting ? 0.68 : 0.52;
+      const maxLeanRad = racer.isDrifting ? 0.68 : 0.54;
       racer.lean = lerp(racer.lean, targetLean, Math.min(1, dt * 11));
       racer.pitch = lerp(racer.pitch, targetPitch, Math.min(1, dt * 10));
       const targetSlip = racer.isDrifting ? -racer.lean * 0.28 : 0;
@@ -723,6 +807,12 @@ export class MotorRaceEngine {
       racer.visual.slipGroup.rotation.y = racer.slipAngle;
       racer.visual.leanGroup.rotation.x = racer.lean * maxLeanRad;
       racer.visual.pitchGroup.rotation.z = racer.pitch;
+
+      // Hide bike body only in cockpit/bumper first-person cams for local player
+      const hideLocalMesh =
+        racer.isLocal &&
+        (this.cameraMode === 'cockpit' || this.cameraMode === 'bumper');
+      racer.visual.leanGroup.visible = !hideLocalMesh;
 
       const wheelSpin = (racer.speed * dt) / 3.2;
       racer.visual.frontWheel.rotation.z -= wheelSpin;
@@ -745,8 +835,8 @@ export class MotorRaceEngine {
         }
       }
 
-      racer.visual.flameLeft.visible = racer.isBoosting;
-      racer.visual.flameRight.visible = racer.isBoosting;
+      racer.visual.flameLeft.visible = racer.isBoosting && !hideLocalMesh;
+      racer.visual.flameRight.visible = racer.isBoosting && !hideLocalMesh;
       if (racer.isBoosting) {
         const flicker = 0.85 + Math.random() * 0.55;
         racer.visual.flameLeft.scale.set(flicker, 1, 1);
@@ -759,7 +849,6 @@ export class MotorRaceEngine {
       }
     }
 
-    // Real bike-to-traffic / bike-to-bike collision physics
     this.resolveCollisions(now);
   }
 
@@ -837,7 +926,9 @@ export class MotorRaceEngine {
     const surfaceMult = onTrack ? 1 : PHYSICS.offTrackMultiplier;
 
     const rampRate =
-      input.steer === 0 ? PHYSICS.steerRampRate * 1.4 : PHYSICS.steerRampRate;
+      Math.abs(input.steer) < 0.05
+        ? PHYSICS.steerRampRate * 1.4
+        : PHYSICS.steerRampRate;
     const steerDelta = input.steer - racer.steerSmoothed;
     const maxStep = rampRate * dt;
     if (Math.abs(steerDelta) <= maxStep) {
@@ -855,12 +946,12 @@ export class MotorRaceEngine {
     let lateralSpeed = racer.vx * rx + racer.vy * ry;
 
     const wantsDrift =
-      Boolean(input.drift) || (input.brake && input.steer !== 0);
+      Boolean(input.drift) || (input.brake && Math.abs(input.steer) > 0.15);
     const canDrift =
       isLocalPlayer &&
       wantsDrift &&
       forwardSpeed >= PHYSICS.maxSpeed * 0.35 &&
-      (input.steer !== 0 || racer.isDrifting);
+      (Math.abs(input.steer) > 0.15 || racer.isDrifting);
 
     if (canDrift) {
       racer.isDrifting = true;
@@ -904,11 +995,17 @@ export class MotorRaceEngine {
     const effectiveMaxSpeed =
       PHYSICS.maxSpeed * speedCapMult * surfaceMult * boostMult * driftSpeedMult;
 
+    // Torque curve + quadratic aerodynamic drag + rolling resistance
     const speedFactor = Math.min(
       1,
       Math.abs(forwardSpeed) / Math.max(1, effectiveMaxSpeed)
     );
     const torqueScale = 1.25 - 0.55 * speedFactor;
+    const aeroDrag = PHYSICS.aeroDragCoeff * forwardSpeed * Math.abs(forwardSpeed);
+    const rollingRes =
+      Math.abs(forwardSpeed) > 1
+        ? Math.sign(forwardSpeed) * PHYSICS.rollingResistance * (onTrack ? 1 : 2.2)
+        : 0;
 
     if (racer.isDrifting) {
       const targetDriftSpeed =
@@ -922,18 +1019,23 @@ export class MotorRaceEngine {
         );
       }
     } else if (input.throttle) {
-      forwardSpeed += PHYSICS.acceleration * boostMult * torqueScale * dt;
+      forwardSpeed +=
+        (PHYSICS.acceleration * boostMult * torqueScale -
+          aeroDrag * 0.35 -
+          rollingRes * 0.25) *
+        dt;
     } else if (input.brake) {
       if (forwardSpeed > 0) {
-        forwardSpeed -= PHYSICS.brakeDeceleration * dt;
+        forwardSpeed -= (PHYSICS.brakeDeceleration + aeroDrag + rollingRes) * dt;
       } else {
         forwardSpeed -= PHYSICS.acceleration * 0.6 * dt;
       }
     } else {
+      const totalCoastDecel = aeroDrag + rollingRes;
       if (forwardSpeed > 0) {
-        forwardSpeed = Math.max(0, forwardSpeed - PHYSICS.friction * dt);
+        forwardSpeed = Math.max(0, forwardSpeed - totalCoastDecel * dt);
       } else if (forwardSpeed < 0) {
-        forwardSpeed = Math.min(0, forwardSpeed + PHYSICS.friction * dt);
+        forwardSpeed = Math.min(0, forwardSpeed - totalCoastDecel * dt);
       }
     }
 
@@ -946,32 +1048,38 @@ export class MotorRaceEngine {
 
     forwardSpeed = clamp(forwardSpeed, -PHYSICS.reverseMaxSpeed, effectiveMaxSpeed);
 
-    const speedRatio = Math.min(1, Math.abs(forwardSpeed) / 110);
-    const highSpeedStability = racer.isDrifting
+    // Bicycle / Ackermann steering: omega = v * tan(delta) / wheelbase
+    const highSpeedUndersteer = racer.isDrifting
       ? 1
       : 1 - 0.25 * Math.min(1, Math.abs(forwardSpeed) / PHYSICS.maxSpeed);
-    const turnDir = forwardSpeed >= -5 ? 1 : -1;
     const turnMult = racer.isDrifting ? PHYSICS.driftTurnMultiplier : 1;
-    racer.angle = normalizeAngle(
-      racer.angle +
-        racer.steerSmoothed *
-          PHYSICS.turnRateRad *
-          turnMult *
-          speedRatio *
-          highSpeedStability *
-          turnDir *
-          dt
-    );
+    const steerAngle =
+      racer.steerSmoothed *
+      PHYSICS.maxSteerAngleRad *
+      turnMult *
+      highSpeedUndersteer;
+    const angularVel = (forwardSpeed * Math.tan(steerAngle)) / PHYSICS.wheelbase;
+    racer.angle = normalizeAngle(racer.angle + angularVel * dt);
 
     fx = Math.cos(racer.angle);
     fy = Math.sin(racer.angle);
     rx = -fy;
     ry = fx;
 
+    // Centrifugal load transfer + tire slip
+    const centrifugalAccel = Math.abs(forwardSpeed * angularVel);
+    const slipLoadFactor =
+      1 / (1 + centrifugalAccel * PHYSICS.weightTransferCoeff * 0.0012);
     const grip =
       (racer.isDrifting ? PHYSICS.driftLateralGrip : PHYSICS.lateralGrip) *
-      (onTrack ? 1 : 0.75);
+      (onTrack ? 1 : 0.75) *
+      slipLoadFactor;
     lateralSpeed *= Math.exp(-grip * dt);
+
+    const slipDrag = Math.abs(lateralSpeed) * 0.28 * dt;
+    if (forwardSpeed > slipDrag) {
+      forwardSpeed -= slipDrag;
+    }
 
     racer.vx = fx * forwardSpeed + rx * lateralSpeed;
     racer.vy = fy * forwardSpeed + ry * lateralSpeed;
@@ -1064,17 +1172,30 @@ export class MotorRaceEngine {
     }
   }
 
-  private updateChaseCamera(dt: number, now: number): void {
+  private updateCamera(dt: number, now: number): void {
     const local = this.racers.get(this.localId);
     if (!local) return;
 
-    const fx = Math.cos(local.angle);
-    const fz = Math.sin(local.angle);
+    // Auto-ease orbit back toward 0 after 3s idle
+    if (!this.isDraggingOrbit && now - this.lastOrbitInteractAt > 3000) {
+      const ease = 1 - Math.exp(-2.2 * dt);
+      this.orbitYaw = lerp(this.orbitYaw, 0, ease);
+      this.orbitPitch = lerp(this.orbitPitch, 0, ease);
+    }
+
+    const viewAngle = local.angle + this.orbitYaw;
+    const fx = Math.cos(viewAngle);
+    const fz = Math.sin(viewAngle);
+    const bikeFx = Math.cos(local.angle);
+    const bikeFz = Math.sin(local.angle);
     const speedRatio = clamp(Math.abs(local.speed) / PHYSICS.maxSpeed, 0, 1.35);
 
-    const targetFov = local.isBoosting
-      ? 78
-      : 60 + Math.min(1, speedRatio) * 12;
+    const targetFov =
+      this.cameraMode === 'overhead'
+        ? 54
+        : local.isBoosting
+          ? 78
+          : 60 + Math.min(1, speedRatio) * 12;
     if (Math.abs(this.camera.fov - targetFov) > 0.05) {
       this.camera.fov = lerp(
         this.camera.fov,
@@ -1084,20 +1205,66 @@ export class MotorRaceEngine {
       this.camera.updateProjectionMatrix();
     }
 
-    const pullBack = 32 + speedRatio * 4 + (local.isBoosting ? 2.5 : 0);
-    const desiredPos = new THREE.Vector3(
-      local.x - fx * pullBack,
-      14.5 + speedRatio * 1.2,
-      local.y - fz * pullBack
-    );
-    const desiredLook = new THREE.Vector3(
-      local.x + fx * 30,
-      6.5,
-      local.y + fz * 30
-    );
+    let desiredPos: THREE.Vector3;
+    let desiredLook: THREE.Vector3;
 
-    this.camPos.lerp(desiredPos, 1 - Math.exp(-9 * dt));
-    this.camLook.lerp(desiredLook, 1 - Math.exp(-13 * dt));
+    if (this.cameraMode === 'cockpit') {
+      desiredPos = new THREE.Vector3(
+        local.x + bikeFx * 3.5,
+        11.2,
+        local.y + bikeFz * 3.5
+      );
+      desiredLook = new THREE.Vector3(
+        local.x + fx * 55,
+        8.5 - this.orbitPitch * 22,
+        local.y + fz * 55
+      );
+      this.camPos.copy(desiredPos);
+      this.camLook.lerp(desiredLook, 1 - Math.exp(-22 * dt));
+    } else if (this.cameraMode === 'bumper') {
+      desiredPos = new THREE.Vector3(
+        local.x + bikeFx * 12.2,
+        4.6,
+        local.y + bikeFz * 12.2
+      );
+      desiredLook = new THREE.Vector3(
+        local.x + fx * 60,
+        4.2 - this.orbitPitch * 18,
+        local.y + fz * 60
+      );
+      this.camPos.copy(desiredPos);
+      this.camLook.lerp(desiredLook, 1 - Math.exp(-24 * dt));
+    } else if (this.cameraMode === 'overhead') {
+      desiredPos = new THREE.Vector3(
+        local.x - fx * 68,
+        105 + this.orbitPitch * 45,
+        local.y - fz * 68
+      );
+      desiredLook = new THREE.Vector3(
+        local.x + bikeFx * 24,
+        2,
+        local.y + bikeFz * 24
+      );
+      this.camPos.lerp(desiredPos, 1 - Math.exp(-8 * dt));
+      this.camLook.lerp(desiredLook, 1 - Math.exp(-12 * dt));
+    } else {
+      // 'chase'
+      const pullBack = 32 + speedRatio * 4 + (local.isBoosting ? 2.5 : 0);
+      const camHeight =
+        14.5 + speedRatio * 1.2 + Math.sin(this.orbitPitch) * 26;
+      desiredPos = new THREE.Vector3(
+        local.x - fx * pullBack,
+        Math.max(4.5, camHeight),
+        local.y - fz * pullBack
+      );
+      desiredLook = new THREE.Vector3(
+        local.x + fx * 30,
+        6.5,
+        local.y + fz * 30
+      );
+      this.camPos.lerp(desiredPos, 1 - Math.exp(-10 * dt));
+      this.camLook.lerp(desiredLook, 1 - Math.exp(-14 * dt));
+    }
 
     if (this.cameraShake > 0.05) {
       const sx = (Math.random() - 0.5) * this.cameraShake;
@@ -1177,7 +1344,8 @@ export class MotorRaceEngine {
       countdown: this.countdown,
       elapsedMs: this.elapsedMs,
       isDrifting: local?.isDrifting ?? false,
-      driftCharge: Math.round(local?.driftCharge ?? 0)
+      driftCharge: Math.round(local?.driftCharge ?? 0),
+      cameraMode: this.cameraMode
     });
   }
 
@@ -1186,6 +1354,13 @@ export class MotorRaceEngine {
     this.resizeObserver.disconnect();
     window.removeEventListener('keydown', this.handleKeyDown);
     window.removeEventListener('keyup', this.handleKeyUp);
+
+    const canvas = this.renderer.domElement;
+    canvas.removeEventListener('pointerdown', this.handlePointerDown);
+    window.removeEventListener('pointermove', this.handlePointerMove);
+    window.removeEventListener('pointerup', this.handlePointerUp);
+    window.removeEventListener('pointercancel', this.handlePointerUp);
+    canvas.removeEventListener('dblclick', this.handleDoubleClick);
 
     for (const unsub of this.unsubscribeCallbacks) {
       if (typeof unsub === 'function') {
@@ -1205,8 +1380,8 @@ export class MotorRaceEngine {
     this.particles.dispose();
     this.track3d.dispose();
     this.renderer.dispose();
-    if (this.renderer.domElement.parentElement === this.container) {
-      this.container.removeChild(this.renderer.domElement);
+    if (canvas.parentElement === this.container) {
+      this.container.removeChild(canvas);
     }
   }
 }
