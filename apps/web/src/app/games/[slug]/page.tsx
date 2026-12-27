@@ -12,11 +12,18 @@ import {
   RefreshCw,
   Wifi,
   WifiOff,
-  Users
+  Users,
+  Trophy,
+  Flame,
+  Gauge,
+  RotateCcw
 } from 'lucide-react';
 import {
   GAME_CATALOG,
+  LAPS_TO_WIN,
   type GameSlug,
+  type MatchResultPayload,
+  type RaceFinishedEvent,
   type RoomPhase
 } from '@gamehub/shared';
 import { GameCanvas } from '@/components/GameCanvas';
@@ -30,6 +37,33 @@ interface RoomPlayerSummary {
   displayName: string;
   isReady: boolean;
   isBot: boolean;
+}
+
+interface HudSnapshot {
+  lap: number;
+  totalLaps: number;
+  position: number;
+  totalRacers: number;
+  speed: number;
+  boostFuel: number;
+  phase: RoomPhase;
+  countdown: number;
+}
+
+function formatOrdinal(n: number): string {
+  if (n === 1) return '1st';
+  if (n === 2) return '2nd';
+  if (n === 3) return '3rd';
+  return `${n}th`;
+}
+
+function formatTimeMs(ms: number | null | undefined): string {
+  if (ms == null || !Number.isFinite(ms) || ms <= 0) return '—';
+  const totalSeconds = ms / 1000;
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = Math.floor(totalSeconds % 60);
+  const millis = Math.floor(ms % 1000);
+  return `${minutes}:${String(seconds).padStart(2, '0')}.${String(millis).padStart(3, '0')}`;
 }
 
 function GameRoomContent() {
@@ -53,6 +87,19 @@ function GameRoomContent() {
   const [copiedCode, setCopiedCode] = useState(false);
   const [isReady, setIsReady] = useState(false);
   const [retryToken, setRetryToken] = useState(0);
+  const [connectedRoomKey, setConnectedRoomKey] = useState<string | null>(null);
+
+  const [hud, setHud] = useState<HudSnapshot>({
+    lap: 1,
+    totalLaps: LAPS_TO_WIN,
+    position: 1,
+    totalRacers: 1,
+    speed: 0,
+    boostFuel: 100,
+    phase: 'waiting',
+    countdown: 0
+  });
+  const [raceResults, setRaceResults] = useState<MatchResultPayload[] | null>(null);
 
   const roomRef = useRef<Room | null>(null);
   const touchInputRef = useRef<TouchInputState>({
@@ -70,7 +117,10 @@ function GameRoomContent() {
 
     async function join() {
       setConnectionState('connecting');
+      setConnectedRoomKey(null);
       setErrorMessage(null);
+      setRaceResults(null);
+      setIsReady(false);
       setStatusMessage('Connecting to game server...');
 
       try {
@@ -100,11 +150,17 @@ function GameRoomContent() {
         activeRoom = room;
         roomRef.current = room;
         setConnectionState('connected');
+        setConnectedRoomKey(`${room.roomId}-${Date.now()}`);
         setStatusMessage('Connected to room');
 
         room.onStateChange((state: Record<string, unknown>) => {
           const nextPhase = state.phase as RoomPhase | undefined;
-          if (nextPhase) setPhase(nextPhase);
+          if (nextPhase) {
+            setPhase(nextPhase);
+            if (nextPhase === 'waiting' || nextPhase === 'countdown') {
+              setRaceResults(null);
+            }
+          }
 
           const vehicles = state.vehicles as
             | Map<string, Record<string, unknown>>
@@ -149,30 +205,73 @@ function GameRoomContent() {
     };
   }, [game, slug, mode, roomCode, retryToken]);
 
-  const handleCanvasMount = useCallback((container: HTMLDivElement) => {
-    // Phase 2 shell: Phaser 3 scenes (CarRaceScene / MotorRaceScene) mount here in Phase 3 & 4.
-    const notice = document.createElement('div');
-    notice.className =
-      'flex h-full w-full flex-col items-center justify-center text-center p-6 text-slate-400';
-    notice.innerHTML = `
-      <div class="rounded-2xl border border-slate-800 bg-slate-900/80 px-6 py-5 max-w-md">
-        <p class="text-sm font-semibold text-white">Game Viewport Ready</p>
-        <p class="mt-1 text-xs text-slate-400">
-          60 FPS Phaser 3 canvas container mounted via useRef.
-        </p>
-      </div>
-    `;
-    container.appendChild(notice);
-    return () => {
-      container.innerHTML = '';
-    };
-  }, []);
+  const handleCanvasMount = useCallback(
+    (container: HTMLDivElement) => {
+      const room = roomRef.current;
+      if (!room) return;
+
+      let destroyed = false;
+      let cleanupGame: (() => void) | undefined;
+
+      const callbacks = {
+        onHudUpdate: (nextHud: HudSnapshot) => {
+          setHud(nextHud);
+        },
+        onCountdown: (countdown: number) => {
+          setHud((prev) => ({ ...prev, phase: 'countdown', countdown }));
+        },
+        onRaceStart: () => {
+          setHud((prev) => ({ ...prev, phase: 'racing', countdown: 0 }));
+          setRaceResults(null);
+        },
+        onRaceFinished: (event: RaceFinishedEvent) => {
+          setPhase(event.phase);
+          setRaceResults(event.results);
+        }
+      };
+
+      (async () => {
+        if (slug === 'car-race') {
+          const { mountCarRace } = await import('@/games/car-race');
+          if (destroyed) return;
+          cleanupGame = mountCarRace({
+            container,
+            room,
+            touchInputRef,
+            callbacks
+          });
+        } else if (slug === 'motor-race') {
+          const { mountMotorRaceGame } = await import('@/games/motor-race');
+          if (destroyed) return;
+          cleanupGame = mountMotorRaceGame({
+            container,
+            room,
+            touchInputRef,
+            callbacks
+          });
+        }
+      })();
+
+      return () => {
+        destroyed = true;
+        cleanupGame?.();
+      };
+    },
+    [slug]
+  );
 
   function handleToggleReady() {
     if (!roomRef.current) return;
     const next = !isReady;
     setIsReady(next);
     roomRef.current.send('ready', { isReady: next });
+  }
+
+  function handleRematch() {
+    if (!roomRef.current) return;
+    setRaceResults(null);
+    setIsReady(false);
+    roomRef.current.send('rematch');
   }
 
   async function handleCopyCode() {
@@ -276,7 +375,152 @@ function GameRoomContent() {
 
       {/* Main Viewport */}
       <div className="relative flex-1 overflow-hidden">
-        <GameCanvas onMount={handleCanvasMount} />
+        {connectedRoomKey ? (
+          <GameCanvas key={connectedRoomKey} onMount={handleCanvasMount} />
+        ) : (
+          <div className="h-full w-full bg-slate-950" />
+        )}
+
+        {/* Low-Frequency Race HUD */}
+        {connectionState === 'connected' && (
+          <div className="pointer-events-none absolute inset-x-0 top-0 z-10 flex items-start justify-between p-3 sm:p-4">
+            <div className="flex items-center gap-2.5 rounded-xl border border-slate-800/80 bg-slate-950/75 px-3.5 py-2 backdrop-blur-md">
+              <div>
+                <p className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                  Pos
+                </p>
+                <p className="text-lg font-extrabold leading-tight text-white">
+                  {formatOrdinal(hud.position)}
+                  <span className="text-xs font-medium text-slate-400">
+                    /{hud.totalRacers}
+                  </span>
+                </p>
+              </div>
+              <div className="h-7 w-px bg-slate-800" />
+              <div>
+                <p className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                  Lap
+                </p>
+                <p className="text-lg font-extrabold leading-tight text-white">
+                  {Math.min(hud.lap, hud.totalLaps)}
+                  <span className="text-xs font-medium text-slate-400">
+                    /{hud.totalLaps}
+                  </span>
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-3 rounded-xl border border-slate-800/80 bg-slate-950/75 px-3.5 py-2 backdrop-blur-md">
+              <div className="flex items-center gap-1.5">
+                <Gauge className="h-4 w-4 text-blue-400" />
+                <span className="font-mono text-sm font-bold text-white">
+                  {Math.round(hud.speed)}
+                </span>
+                <span className="text-[10px] text-slate-400">km/h</span>
+              </div>
+              <div className="h-5 w-px bg-slate-800" />
+              <div className="flex items-center gap-2">
+                <Flame className="h-4 w-4 text-amber-400" />
+                <div className="h-2 w-20 overflow-hidden rounded-full bg-slate-800">
+                  <div
+                    className="h-full rounded-full bg-gradient-to-r from-amber-500 to-orange-400 transition-all duration-100"
+                    style={{
+                      width: `${Math.max(0, Math.min(100, hud.boostFuel))}%`
+                    }}
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Countdown Overlay */}
+        {connectionState === 'connected' &&
+          hud.phase === 'countdown' &&
+          hud.countdown > 0 && (
+            <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center">
+              <div className="rounded-3xl border border-white/10 bg-slate-950/70 px-10 py-6 text-center backdrop-blur-md">
+                <p className="text-xs font-bold uppercase tracking-widest text-amber-400">
+                  Get Ready
+                </p>
+                <p className="mt-1 text-6xl font-black text-white">
+                  {hud.countdown}
+                </p>
+              </div>
+            </div>
+          )}
+
+        {/* Post-Match Podium Modal */}
+        {raceResults && (
+          <div className="absolute inset-0 z-30 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
+            <div className="w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900 p-6 shadow-2xl">
+              <div className="flex items-center gap-2.5">
+                <Trophy className="h-6 w-6 text-amber-400" />
+                <h2 className="text-xl font-extrabold text-white">
+                  Race Results
+                </h2>
+              </div>
+
+              <div className="mt-4 space-y-2">
+                {raceResults.map((r) => (
+                  <div
+                    key={r.sessionId}
+                    className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-950/80 px-3.5 py-2.5"
+                  >
+                    <div className="flex items-center gap-3">
+                      <span
+                        className={`flex h-7 w-7 items-center justify-center rounded-lg text-xs font-extrabold ${
+                          r.placement === 1
+                            ? 'bg-amber-500/20 text-amber-300'
+                            : r.placement === 2
+                              ? 'bg-slate-400/20 text-slate-200'
+                              : r.placement === 3
+                                ? 'bg-orange-500/20 text-orange-300'
+                                : 'bg-slate-800 text-slate-400'
+                        }`}
+                      >
+                        {formatOrdinal(r.placement)}
+                      </span>
+                      <div>
+                        <p className="text-sm font-bold text-white">
+                          {r.displayName}
+                          {r.isBot && (
+                            <span className="ml-1.5 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] font-medium text-slate-400">
+                              BOT
+                            </span>
+                          )}
+                        </p>
+                        <p className="text-[11px] text-slate-400">
+                          Best Lap: {formatTimeMs(r.bestLapMs)}
+                        </p>
+                      </div>
+                    </div>
+                    <span className="font-mono text-xs font-semibold text-emerald-400">
+                      {formatTimeMs(r.finishTimeMs)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+
+              <div className="mt-6 flex gap-3">
+                <button
+                  type="button"
+                  onClick={handleRematch}
+                  className="inline-flex flex-1 items-center justify-center gap-2 rounded-xl bg-blue-600 py-2.5 text-sm font-bold text-white transition hover:bg-blue-500"
+                >
+                  <RotateCcw className="h-4 w-4" />
+                  Rematch
+                </button>
+                <Link
+                  href="/"
+                  className="inline-flex flex-1 items-center justify-center gap-2 rounded-xl border border-slate-700 bg-slate-800 py-2.5 text-sm font-bold text-white transition hover:bg-slate-700"
+                >
+                  Back to Hub
+                </Link>
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* Connection / Cold-start Overlay */}
         {connectionState !== 'connected' && (
