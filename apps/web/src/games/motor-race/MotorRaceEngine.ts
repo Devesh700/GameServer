@@ -18,6 +18,7 @@ import type { TouchInputState } from '@/components/TouchControls';
 import { createBike3D, type Bike3DVisual } from './bike3d';
 import { createEnvironmentMap } from './envMap';
 import { ParticleSystem3D } from './particles3d';
+import { createSkyDome, type SkyDomeHandle } from './skyDome';
 import { buildMotorTrack3D, type Track3DHandle } from './track3d';
 import {
   HIGHWAY_OBSTACLES,
@@ -30,6 +31,8 @@ interface RacerRuntime {
   visual: Bike3DVisual;
   isLocal: boolean;
   isBot: boolean;
+  waypointIndex: number;
+  laneOffset: number;
   x: number;
   y: number;
   vx: number;
@@ -60,12 +63,26 @@ const PHYSICS = VEHICLE_PHYSICS['motor-race'];
 const HUD_EMIT_INTERVAL_MS = 100;
 const INPUT_SEND_INTERVAL_MS = 40;
 const MIN_INPUT_INTERVAL_MS = 20;
+const LOCAL_FREE_ROAM_ID = 'local-player';
 
-const MAP_SKY_HEX: Record<MapId, number> = {
-  'coastal-highway': 0xcbb9a4,
-  'alpine-pass': 0xbccbd9,
-  'city-circuit': 0xa89d94
-};
+const TRAFFIC_COLORS = [
+  '#ef4444',
+  '#3b82f6',
+  '#10b981',
+  '#eab308',
+  '#a855f7',
+  '#ec4899',
+  '#06b6d4'
+];
+const TRAFFIC_NAMES = [
+  'NightRider',
+  'ApexMoto',
+  'Veloce',
+  'ShadowGP',
+  'TurboDuc',
+  'DriftR1',
+  'NitroZX'
+];
 
 function normalizeAngle(angle: number): number {
   let a = angle;
@@ -109,17 +126,19 @@ function closestPointOnSegment(
 
 export class MotorRaceEngine {
   private readonly container: HTMLDivElement;
-  private readonly room: Room;
+  private readonly room: Room | null;
   private readonly touchInputRef?: { current: TouchInputState };
   private readonly callbacks?: MotorRaceCallbacks;
   private readonly mapId: MapId;
   private readonly track: TrackConfig;
+  private readonly localId: string;
 
   private readonly scene: THREE.Scene;
   private readonly camera: THREE.PerspectiveCamera;
   private readonly renderer: THREE.WebGLRenderer;
   private readonly dirLight: THREE.DirectionalLight;
   private readonly envRT: THREE.WebGLRenderTarget;
+  private readonly skyDome: SkyDomeHandle;
   private readonly track3d: Track3DHandle;
   private readonly particles: ParticleSystem3D;
   private readonly resizeObserver: ResizeObserver;
@@ -155,9 +174,11 @@ export class MotorRaceEngine {
     this.room = options.room;
     this.touchInputRef = options.touchInputRef;
     this.callbacks = options.callbacks;
+    this.localId = this.room ? this.room.sessionId : LOCAL_FREE_ROAM_ID;
 
-    const rawState = (this.room.state as unknown as Record<string, unknown>) ?? {};
-    const stateMapId = typeof rawState.mapId === 'string' ? (rawState.mapId as MapId) : undefined;
+    const rawState = (this.room?.state as unknown as Record<string, unknown>) ?? {};
+    const stateMapId =
+      typeof rawState.mapId === 'string' ? (rawState.mapId as MapId) : undefined;
     this.mapId = options.mapId ?? stateMapId ?? 'alpine-pass';
     this.track = getTrackConfig(this.mapId, 'motor-race');
     this.totalLaps =
@@ -170,19 +191,19 @@ export class MotorRaceEngine {
     const width = Math.max(320, this.container.clientWidth || 960);
     const height = Math.max(240, this.container.clientHeight || 600);
 
-    const skyColor = MAP_SKY_HEX[this.mapId] ?? 0xbccbd9;
+    // Moonlit twilight/night atmosphere so headlights, taillights & clouds shine
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(skyColor);
-    this.scene.fog = new THREE.FogExp2(skyColor, 0.00042);
+    this.scene.background = new THREE.Color(0x0b1322);
+    this.scene.fog = new THREE.FogExp2(0x0d172a, 0.00044);
 
-    this.camera = new THREE.PerspectiveCamera(60, width / height, 1, 3200);
+    this.camera = new THREE.PerspectiveCamera(60, width / height, 1, 3600);
 
     this.renderer = new THREE.WebGLRenderer({
       antialias: true,
       powerPreference: 'high-performance'
     });
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.05;
+    this.renderer.toneMappingExposure = 1.1;
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
@@ -193,10 +214,15 @@ export class MotorRaceEngine {
     this.envRT = createEnvironmentMap(this.renderer, this.mapId);
     this.scene.environment = this.envRT.texture;
 
-    const hemi = new THREE.HemisphereLight(0xd8e8f8, 0x4c483d, 0.95);
+    // Custom GLSL raymarched cloud sky dome
+    this.skyDome = createSkyDome();
+    this.scene.add(this.skyDome.mesh);
+
+    const hemi = new THREE.HemisphereLight(0x4f71a6, 0x161b24, 0.85);
     this.scene.add(hemi);
 
-    this.dirLight = new THREE.DirectionalLight(0xffe0ba, 1.85);
+    // Silver-blue moonlight directional light with soft shadows
+    this.dirLight = new THREE.DirectionalLight(0xc9ddff, 1.55);
     this.dirLight.position.set(850, 240, 320);
     this.dirLight.castShadow = true;
     this.dirLight.shadow.mapSize.set(1024, 1024);
@@ -213,7 +239,7 @@ export class MotorRaceEngine {
     this.track3d = buildMotorTrack3D(this.track, this.mapId);
     this.scene.add(this.track3d.group);
 
-    this.particles = new ParticleSystem3D(200, 150, 30);
+    this.particles = new ParticleSystem3D(320, 36);
     this.scene.add(this.particles.group);
 
     this.resizeObserver = new ResizeObserver(() => this.handleResize());
@@ -222,11 +248,116 @@ export class MotorRaceEngine {
     window.addEventListener('keydown', this.handleKeyDown);
     window.addEventListener('keyup', this.handleKeyUp);
 
-    this.bindRoomEvents();
-    this.syncFromRoomState(rawState);
+    if (this.room) {
+      this.bindRoomEvents();
+      this.syncFromRoomState(rawState);
+    } else {
+      this.initOfflineFreeRoam();
+    }
 
     this.lastFrameMs = performance.now();
     this.rafId = requestAnimationFrame(this.loop);
+  }
+
+  private initOfflineFreeRoam(): void {
+    this.phase = 'racing';
+    const spawn = this.track.spawnPoints[0] ?? { x: 640, y: 260, angle: 0 };
+    const localVisual = createBike3D('Rider', '#f97316', true);
+    localVisual.root.position.set(spawn.x, 0, spawn.y);
+    localVisual.root.rotation.y = -spawn.angle;
+    this.scene.add(localVisual.root);
+
+    this.racers.set(this.localId, {
+      sessionId: this.localId,
+      visual: localVisual,
+      isLocal: true,
+      isBot: false,
+      waypointIndex: 1,
+      laneOffset: 0,
+      x: spawn.x,
+      y: spawn.y,
+      vx: 0,
+      vy: 0,
+      steerSmoothed: 0,
+      angle: spawn.angle,
+      speed: 0,
+      lean: 0,
+      pitch: 0,
+      slipAngle: 0,
+      boostFuel: 100,
+      isBoosting: false,
+      isDrifting: false,
+      driftCharge: 0,
+      targetX: spawn.x,
+      targetY: spawn.y,
+      targetAngle: spawn.angle,
+      targetSpeed: 0,
+      targetDrifting: false,
+      targetDriftCharge: 0,
+      lap: 1,
+      checkpointIndex: 0,
+      finished: false,
+      finishTimeMs: 0
+    });
+
+    // Spawn 7 AI traffic bikes roaming the selected map
+    const wps = this.track.waypoints;
+    const trafficCount = 7;
+    for (let i = 0; i < trafficCount; i++) {
+      const wpIdx = Math.floor(((i + 1) / (trafficCount + 1)) * wps.length) % wps.length;
+      const nextWp = wps[(wpIdx + 1) % wps.length];
+      const curWp = wps[wpIdx];
+      const angle = Math.atan2(nextWp.y - curWp.y, nextWp.x - curWp.x);
+      const laneOffset = ((i % 3) - 1) * 28;
+      const rx = -Math.sin(angle) * laneOffset;
+      const ry = Math.cos(angle) * laneOffset;
+      const startX = curWp.x + rx;
+      const startY = curWp.y + ry;
+
+      const id = `traffic-${i + 1}`;
+      const visual = createBike3D(
+        TRAFFIC_NAMES[i % TRAFFIC_NAMES.length],
+        TRAFFIC_COLORS[i % TRAFFIC_COLORS.length],
+        false
+      );
+      visual.root.position.set(startX, 0, startY);
+      visual.root.rotation.y = -angle;
+      this.scene.add(visual.root);
+
+      const initSpeed = PHYSICS.maxSpeed * (0.55 + (i % 3) * 0.12);
+      this.racers.set(id, {
+        sessionId: id,
+        visual,
+        isLocal: false,
+        isBot: true,
+        waypointIndex: (wpIdx + 1) % wps.length,
+        laneOffset,
+        x: startX,
+        y: startY,
+        vx: Math.cos(angle) * initSpeed,
+        vy: Math.sin(angle) * initSpeed,
+        steerSmoothed: 0,
+        angle,
+        speed: initSpeed,
+        lean: 0,
+        pitch: 0,
+        slipAngle: 0,
+        boostFuel: 100,
+        isBoosting: false,
+        isDrifting: false,
+        driftCharge: 0,
+        targetX: startX,
+        targetY: startY,
+        targetAngle: angle,
+        targetSpeed: initSpeed,
+        targetDrifting: false,
+        targetDriftCharge: 0,
+        lap: 1,
+        checkpointIndex: 0,
+        finished: false,
+        finishTimeMs: 0
+      });
+    }
   }
 
   private isPointOnTrack(x: number, y: number): boolean {
@@ -261,6 +392,7 @@ export class MotorRaceEngine {
   };
 
   private bindRoomEvents(): void {
+    if (!this.room) return;
     const onStateChange = (state: Record<string, unknown>) => {
       this.syncFromRoomState(state);
     };
@@ -318,7 +450,7 @@ export class MotorRaceEngine {
       seenIds.add(id);
       let racer = this.racers.get(id);
       if (!racer) {
-        const isLocal = id === this.room.sessionId;
+        const isLocal = id === this.localId;
         const visual = createBike3D(
           snap.displayName || 'Racer',
           snap.vehicleColor || '#f97316',
@@ -333,6 +465,8 @@ export class MotorRaceEngine {
           visual,
           isLocal,
           isBot: Boolean(snap.isBot),
+          waypointIndex: 1,
+          laneOffset: 0,
           x: snap.x,
           y: snap.y,
           vx: Math.cos(snap.angle) * snap.speed,
@@ -443,6 +577,7 @@ export class MotorRaceEngine {
     time: number,
     input: Omit<PlayerInput, 'seq'>
   ): void {
+    if (!this.room) return;
     const signature = `${input.throttle ? 1 : 0}${input.brake ? 1 : 0}${input.steer}${input.boost ? 1 : 0}${input.drift ? 1 : 0}`;
     const changed = signature !== this.lastSentSignature;
     const elapsed = time - this.lastInputSentAt;
@@ -465,6 +600,10 @@ export class MotorRaceEngine {
     this.lastFrameMs = now;
     const dt = Math.max(0.001, deltaMs / 1000);
 
+    if (!this.room) {
+      this.elapsedMs += deltaMs;
+    }
+
     const input = this.readCurrentInput();
     if (this.phase === 'racing') {
       this.sendInputIfNeeded(now, input);
@@ -474,11 +613,42 @@ export class MotorRaceEngine {
     this.updateRacers(dt, now, input);
     this.particles.update(dt);
     this.updateChaseCamera(dt, now);
+    this.skyDome.update(now / 1000, this.camera.position);
     this.emitHudIfNeeded(now);
 
     this.renderer.render(this.scene, this.camera);
     this.rafId = requestAnimationFrame(this.loop);
   };
+
+  private computeOfflineTrafficInput(racer: RacerRuntime): Omit<PlayerInput, 'seq'> {
+    const wps = this.track.waypoints;
+    if (wps.length === 0) {
+      return { throttle: true, brake: false, steer: 0, boost: false, drift: false };
+    }
+    const wp = wps[racer.waypointIndex % wps.length];
+    const targetX = wp.x + racer.laneOffset;
+    const targetY = wp.y + racer.laneOffset;
+    const dx = targetX - racer.x;
+    const dy = targetY - racer.y;
+
+    if (dx * dx + dy * dy < 105 * 105) {
+      racer.waypointIndex = (racer.waypointIndex + 1) % wps.length;
+    }
+
+    const targetAngle = Math.atan2(dy, dx);
+    const diff = normalizeAngle(targetAngle - racer.angle);
+    const steer: -1 | 0 | 1 = diff < -0.12 ? -1 : diff > 0.12 ? 1 : 0;
+    const shouldBrake =
+      Math.abs(diff) > 1.2 && racer.speed > PHYSICS.maxSpeed * 0.6;
+
+    return {
+      throttle: !shouldBrake,
+      brake: shouldBrake,
+      steer,
+      boost: false,
+      drift: false
+    };
+  }
 
   private updateRacers(
     dt: number,
@@ -490,7 +660,7 @@ export class MotorRaceEngine {
     if (canSpawnTrail) this.nitroSpawnAccum = 0;
 
     this.driftFxAccum += dt;
-    const canSpawnDriftFx = this.driftFxAccum >= 0.035;
+    const canSpawnDriftFx = this.driftFxAccum >= 0.032;
     if (canSpawnDriftFx) this.driftFxAccum = 0;
 
     for (const racer of this.racers.values()) {
@@ -500,9 +670,9 @@ export class MotorRaceEngine {
 
       if (racer.isLocal && this.phase === 'racing' && !racer.finished) {
         const prevSpeed = racer.speed;
-        this.stepLocalPrediction(racer, localInput, dt, now);
+        this.stepBikeKinematics(racer, localInput, dt, now, true);
 
-        const speedScale = Math.min(1, Math.abs(racer.speed) / 220);
+        const speedScale = Math.min(1, Math.abs(racer.speed) / 200);
         targetLean = racer.steerSmoothed * speedScale;
         isBraking = localInput.brake && !racer.isDrifting;
         racer.isBoosting =
@@ -516,8 +686,16 @@ export class MotorRaceEngine {
         } else if (isBraking && racer.speed > 40) {
           targetPitch = -0.12;
         } else {
-          targetPitch = clamp(accelDelta * 0.00018, -0.1, 0.1);
+          targetPitch = clamp(accelDelta * 0.00022, -0.1, 0.1);
         }
+      } else if (!this.room && racer.isBot) {
+        // Offline Free Roam AI traffic
+        const aiInput = this.computeOfflineTrafficInput(racer);
+        this.stepBikeKinematics(racer, aiInput, dt, now, false);
+        const speedScale = Math.min(1, Math.abs(racer.speed) / 200);
+        targetLean = racer.steerSmoothed * speedScale;
+        isBraking = aiInput.brake;
+        racer.isBoosting = false;
       } else {
         const prevAngle = racer.angle;
         const prevSpeed = racer.speed;
@@ -550,14 +728,21 @@ export class MotorRaceEngine {
       racer.visual.frontWheel.rotation.z -= wheelSpin;
       racer.visual.rearWheel.rotation.z -= wheelSpin;
 
-      racer.visual.tailLightMat.emissiveIntensity = isBraking ? 2.2 : 0.55;
+      racer.visual.tailLightMat.emissiveIntensity = isBraking ? 3.2 : 1.1;
 
-      if (racer.isDrifting && canSpawnDriftFx) {
+      if ((racer.isDrifting || (isBraking && Math.abs(racer.speed) > 90)) && canSpawnDriftFx) {
         const rearX = racer.x - Math.cos(racer.angle) * 8;
         const rearZ = racer.y - Math.sin(racer.angle) * 8;
-        this.particles.spawnSkidMark(rearX, rearZ, racer.angle - racer.slipAngle);
+        this.particles.spawnSkidMark(
+          rearX,
+          rearZ,
+          racer.angle - racer.slipAngle,
+          racer.isDrifting
+        );
         this.particles.spawnDriftSmoke(rearX, rearZ);
-        this.particles.spawnDriftSparks(rearX, rearZ, racer.angle, racer.driftCharge);
+        if (racer.isDrifting) {
+          this.particles.spawnDriftSparks(rearX, rearZ, racer.angle, racer.driftCharge);
+        }
       }
 
       racer.visual.flameLeft.visible = racer.isBoosting;
@@ -573,13 +758,80 @@ export class MotorRaceEngine {
         }
       }
     }
+
+    // Real bike-to-traffic / bike-to-bike collision physics
+    this.resolveCollisions(now);
   }
 
-  private stepLocalPrediction(
+  private resolveCollisions(now: number): void {
+    const local = this.racers.get(this.localId);
+    if (!local || this.phase !== 'racing') return;
+
+    const minDist = 30;
+    const minDistSq = minDist * minDist;
+    const restitution = 0.68;
+
+    for (const other of this.racers.values()) {
+      if (other.sessionId === local.sessionId) continue;
+      const dx = other.x - local.x;
+      const dy = other.y - local.y;
+      const distSq = dx * dx + dy * dy;
+      if (distSq >= minDistSq) continue;
+
+      const dist = Math.max(0.01, Math.sqrt(distSq));
+      const nx = dx / dist;
+      const ny = dy / dist;
+      const overlap = (minDist - dist) * 0.5 + 0.6;
+
+      local.x -= nx * overlap;
+      local.y -= ny * overlap;
+      if (!this.room) {
+        other.x += nx * overlap;
+        other.y += ny * overlap;
+      }
+
+      const ovx = this.room ? Math.cos(other.angle) * other.speed : other.vx;
+      const ovy = this.room ? Math.sin(other.angle) * other.speed : other.vy;
+
+      const relVn = (ovx - local.vx) * nx + (ovy - local.vy) * ny;
+      if (relVn < 0) {
+        const impulse = -(1 + restitution) * relVn * 0.55;
+        local.vx = (local.vx - impulse * nx) * 0.85;
+        local.vy = (local.vy - impulse * ny) * 0.85;
+        local.speed = clamp(
+          local.vx * Math.cos(local.angle) + local.vy * Math.sin(local.angle),
+          -PHYSICS.reverseMaxSpeed,
+          PHYSICS.maxSpeed * PHYSICS.boostMultiplier
+        );
+
+        if (!this.room) {
+          other.vx = (other.vx + impulse * nx) * 0.85;
+          other.vy = (other.vy + impulse * ny) * 0.85;
+          other.speed = clamp(
+            other.vx * Math.cos(other.angle) + other.vy * Math.sin(other.angle),
+            -PHYSICS.reverseMaxSpeed,
+            PHYSICS.maxSpeed
+          );
+        }
+
+        if (now - this.lastBumpAt >= 260) {
+          this.lastBumpAt = now;
+          this.cameraShake = Math.max(this.cameraShake, 3.4);
+          const hitX = (local.x + other.x) / 2;
+          const hitZ = (local.y + other.y) / 2;
+          this.particles.spawnSparkBurst(hitX, 5.5, hitZ, 22);
+          this.particles.spawnDriftSmoke(hitX, hitZ);
+        }
+      }
+    }
+  }
+
+  private stepBikeKinematics(
     racer: RacerRuntime,
     input: Omit<PlayerInput, 'seq'>,
     dt: number,
-    now: number
+    now: number,
+    isLocalPlayer: boolean
   ): void {
     const onTrack = this.isPointOnTrack(racer.x, racer.y);
     const surfaceMult = onTrack ? 1 : PHYSICS.offTrackMultiplier;
@@ -605,6 +857,7 @@ export class MotorRaceEngine {
     const wantsDrift =
       Boolean(input.drift) || (input.brake && input.steer !== 0);
     const canDrift =
+      isLocalPlayer &&
       wantsDrift &&
       forwardSpeed >= PHYSICS.maxSpeed * 0.35 &&
       (input.steer !== 0 || racer.isDrifting);
@@ -629,9 +882,12 @@ export class MotorRaceEngine {
     }
 
     const miniTurboMult =
-      now < this.miniTurboUntil ? PHYSICS.miniTurboBoostMultiplier : 1;
+      isLocalPlayer && now < this.miniTurboUntil
+        ? PHYSICS.miniTurboBoostMultiplier
+        : 1;
 
-    const isBoosting = input.boost && input.throttle && racer.boostFuel > 0;
+    const isBoosting =
+      isLocalPlayer && input.boost && input.throttle && racer.boostFuel > 0;
     if (isBoosting) {
       racer.boostFuel = Math.max(0, racer.boostFuel - PHYSICS.boostDrainPerSec * dt);
     } else if (!racer.isDrifting) {
@@ -644,8 +900,9 @@ export class MotorRaceEngine {
     );
     const driftSpeedMult =
       racer.isDrifting && boostMult === 1 ? PHYSICS.driftSpeedRetention : 1;
+    const speedCapMult = isLocalPlayer ? 1 : 0.72;
     const effectiveMaxSpeed =
-      PHYSICS.maxSpeed * surfaceMult * boostMult * driftSpeedMult;
+      PHYSICS.maxSpeed * speedCapMult * surfaceMult * boostMult * driftSpeedMult;
 
     const speedFactor = Math.min(
       1,
@@ -765,12 +1022,14 @@ export class MotorRaceEngine {
       racer.speed *= 0.65;
       racer.vx *= 0.65;
       racer.vy *= 0.65;
-      if (now - this.lastBumpAt > 350) {
+      if (isLocalPlayer && now - this.lastBumpAt > 350) {
         this.lastBumpAt = now;
         this.cameraShake = Math.max(this.cameraShake, 2.4);
-        this.particles.spawnSparkBurst(racer.x, 5, racer.y, 14);
+        this.particles.spawnSparkBurst(racer.x, 5, racer.y, 16);
       }
     }
+
+    if (!isLocalPlayer) return;
 
     const vehicleRadius = 14;
     for (const pad of this.track.boostPads) {
@@ -803,29 +1062,10 @@ export class MotorRaceEngine {
         }
       }
     }
-
-    if (now - this.lastBumpAt >= 450) {
-      for (const other of this.racers.values()) {
-        if (other.sessionId === racer.sessionId) continue;
-        const dx = racer.x - other.x;
-        const dy = racer.y - other.y;
-        if (dx * dx + dy * dy <= 32 * 32) {
-          this.lastBumpAt = now;
-          this.cameraShake = Math.max(this.cameraShake, 2.8);
-          this.particles.spawnSparkBurst(
-            (racer.x + other.x) / 2,
-            6,
-            (racer.y + other.y) / 2,
-            16
-          );
-          break;
-        }
-      }
-    }
   }
 
   private updateChaseCamera(dt: number, now: number): void {
-    const local = this.racers.get(this.room.sessionId);
+    const local = this.racers.get(this.localId);
     if (!local) return;
 
     const fx = Math.cos(local.angle);
@@ -875,14 +1115,13 @@ export class MotorRaceEngine {
 
     this.camera.lookAt(this.camLook);
 
-    // Move directional sun shadow frustum with the player's bike
     this.dirLight.position.set(local.x + 150, 220, local.y - 110);
     this.dirLight.target.position.set(local.x, 0, local.y);
     this.dirLight.target.updateMatrixWorld();
 
-    if (local.isBoosting || Math.abs(local.speed) > PHYSICS.maxSpeed * 0.85) {
+    if (local.isBoosting || Math.abs(local.speed) > PHYSICS.maxSpeed * 0.78) {
       this.streakAccum += dt;
-      const interval = local.isBoosting ? 0.022 : 0.055;
+      const interval = local.isBoosting ? 0.02 : 0.048;
       if (this.streakAccum >= interval && now > 0) {
         this.streakAccum = 0;
         this.particles.spawnSpeedStreak(
@@ -924,7 +1163,7 @@ export class MotorRaceEngine {
     if (now - this.lastHudEmitAt < HUD_EMIT_INTERVAL_MS) return;
     this.lastHudEmitAt = now;
 
-    const local = this.racers.get(this.room.sessionId);
+    const local = this.racers.get(this.localId);
     const rawSpeed = local?.speed ?? 0;
     this.callbacks.onHudUpdate({
       lap: local?.lap ?? 1,
@@ -962,6 +1201,7 @@ export class MotorRaceEngine {
     this.racers.clear();
 
     this.envRT.dispose();
+    this.skyDome.dispose();
     this.particles.dispose();
     this.track3d.dispose();
     this.renderer.dispose();

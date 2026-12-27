@@ -31,7 +31,7 @@ export interface MotorRaceCallbacks {
 
 export interface MountMotorRaceOptions {
   container: HTMLDivElement;
-  room: Room;
+  room: Room | null;
   mapId?: MapId;
   mode?: GameMode;
   touchInputRef?: { current: TouchInputState };

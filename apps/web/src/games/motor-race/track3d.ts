@@ -20,15 +20,21 @@ interface SplineSample {
 }
 
 let cachedAsphaltMap: THREE.CanvasTexture | null = null;
+let cachedAsphaltBump: THREE.CanvasTexture | null = null;
 let cachedAsphaltRoughness: THREE.CanvasTexture | null = null;
 let cachedGrassMap: THREE.CanvasTexture | null = null;
 
 function getAsphaltTextures(): {
   map: THREE.CanvasTexture;
+  bumpMap: THREE.CanvasTexture;
   roughnessMap: THREE.CanvasTexture;
 } {
-  if (cachedAsphaltMap && cachedAsphaltRoughness) {
-    return { map: cachedAsphaltMap, roughnessMap: cachedAsphaltRoughness };
+  if (cachedAsphaltMap && cachedAsphaltBump && cachedAsphaltRoughness) {
+    return {
+      map: cachedAsphaltMap,
+      bumpMap: cachedAsphaltBump,
+      roughnessMap: cachedAsphaltRoughness
+    };
   }
 
   const colorCanvas = document.createElement('canvas');
@@ -36,45 +42,57 @@ function getAsphaltTextures(): {
   colorCanvas.height = 256;
   const cCtx = colorCanvas.getContext('2d');
 
+  const bumpCanvas = document.createElement('canvas');
+  bumpCanvas.width = 256;
+  bumpCanvas.height = 256;
+  const bCtx = bumpCanvas.getContext('2d');
+
   const roughCanvas = document.createElement('canvas');
   roughCanvas.width = 256;
   roughCanvas.height = 256;
   const rCtx = roughCanvas.getContext('2d');
 
-  if (cCtx && rCtx) {
-    cCtx.fillStyle = '#2a2d32';
+  if (cCtx && bCtx && rCtx) {
+    cCtx.fillStyle = '#24272d';
     cCtx.fillRect(0, 0, 256, 256);
 
-    rCtx.fillStyle = 'rgb(185, 185, 185)';
+    bCtx.fillStyle = 'rgb(128, 128, 128)';
+    bCtx.fillRect(0, 0, 256, 256);
+
+    rCtx.fillStyle = 'rgb(165, 165, 165)';
     rCtx.fillRect(0, 0, 256, 256);
 
-    for (let i = 0; i < 3200; i++) {
+    for (let i = 0; i < 3600; i++) {
       const x = Math.random() * 256;
       const y = Math.random() * 256;
-      const v = 34 + Math.floor(Math.random() * 22);
-      cCtx.fillStyle = `rgb(${v},${v + 2},${v + 4})`;
+      const v = 30 + Math.floor(Math.random() * 24);
+      cCtx.fillStyle = `rgb(${v},${v + 2},${v + 5})`;
       cCtx.fillRect(x, y, 2, 2);
 
-      const rv = 140 + Math.floor(Math.random() * 90);
+      const bv = 90 + Math.floor(Math.random() * 90);
+      bCtx.fillStyle = `rgb(${bv},${bv},${bv})`;
+      bCtx.fillRect(x, y, 2, 2);
+
+      const rv = 115 + Math.floor(Math.random() * 105);
       rCtx.fillStyle = `rgb(${rv},${rv},${rv})`;
       rCtx.fillRect(x, y, 2, 2);
     }
 
-    // Tire-wear racing grooves
-    cCtx.fillStyle = 'rgba(22, 24, 28, 0.3)';
+    // Tire-wear racing grooves (smoother specular sheen under moonlight & headlights)
+    cCtx.fillStyle = 'rgba(18, 20, 25, 0.34)';
     cCtx.fillRect(0, 52, 256, 38);
     cCtx.fillRect(0, 166, 256, 38);
-    rCtx.fillStyle = 'rgba(105, 105, 105, 0.42)';
+    rCtx.fillStyle = 'rgba(72, 72, 72, 0.55)';
     rCtx.fillRect(0, 52, 256, 38);
     rCtx.fillRect(0, 166, 256, 38);
 
     // Highway edge lines
-    cCtx.fillStyle = 'rgba(215, 218, 222, 0.58)';
+    cCtx.fillStyle = 'rgba(220, 224, 230, 0.65)';
     cCtx.fillRect(0, 8, 256, 4);
     cCtx.fillRect(0, 244, 256, 4);
 
     // Dashed center line
-    cCtx.fillStyle = 'rgba(212, 163, 72, 0.74)';
+    cCtx.fillStyle = 'rgba(224, 174, 82, 0.78)';
     cCtx.fillRect(16, 125, 92, 5);
     cCtx.fillRect(148, 125, 92, 5);
   }
@@ -84,12 +102,21 @@ function getAsphaltTextures(): {
   cachedAsphaltMap.wrapT = THREE.RepeatWrapping;
   cachedAsphaltMap.anisotropy = 4;
 
+  cachedAsphaltBump = new THREE.CanvasTexture(bumpCanvas);
+  cachedAsphaltBump.wrapS = THREE.RepeatWrapping;
+  cachedAsphaltBump.wrapT = THREE.RepeatWrapping;
+  cachedAsphaltBump.anisotropy = 4;
+
   cachedAsphaltRoughness = new THREE.CanvasTexture(roughCanvas);
   cachedAsphaltRoughness.wrapS = THREE.RepeatWrapping;
   cachedAsphaltRoughness.wrapT = THREE.RepeatWrapping;
   cachedAsphaltRoughness.anisotropy = 4;
 
-  return { map: cachedAsphaltMap, roughnessMap: cachedAsphaltRoughness };
+  return {
+    map: cachedAsphaltMap,
+    bumpMap: cachedAsphaltBump,
+    roughnessMap: cachedAsphaltRoughness
+  };
 }
 
 function getGrassTexture(): THREE.CanvasTexture {
@@ -276,15 +303,19 @@ export function buildMotorTrack3D(
   shoulderMesh.receiveShadow = true;
   group.add(shoulderMesh);
 
-  // Smooth weathered tarmac ribbon
-  const { map: asphaltMap, roughnessMap: asphaltRough } = getAsphaltTextures();
+  // Smooth weathered tarmac ribbon with multi-channel map, bumpMap & roughnessMap
+  const { map: asphaltMap, bumpMap: asphaltBump, roughnessMap: asphaltRough } =
+    getAsphaltTextures();
   const roadMesh = new THREE.Mesh(
     buildSplineRibbonGeometry(samples, track.roadWidth, 0.05),
     new THREE.MeshStandardMaterial({
       map: asphaltMap,
+      bumpMap: asphaltBump,
+      bumpScale: 0.35,
       roughnessMap: asphaltRough,
-      roughness: 0.78,
-      metalness: 0.12
+      roughness: 0.72,
+      metalness: 0.16,
+      envMapIntensity: 1.25
     })
   );
   roadMesh.receiveShadow = true;
@@ -658,6 +689,66 @@ export function buildMotorTrack3D(
     }
     group.add(glassSkyscrapers);
   }
+
+  // GPU-Instanced dense realistic roadside forest (multi-tier canopies outside road corridor)
+  const forestCount = 84;
+  const fTrunks = new THREE.InstancedMesh(
+    new THREE.CylinderGeometry(1.8, 2.8, 20, 6),
+    new THREE.MeshStandardMaterial({ color: 0x3b2e22, roughness: 0.95 }),
+    forestCount
+  );
+  const fCanopyLow = new THREE.InstancedMesh(
+    new THREE.ConeGeometry(13, 28, 7),
+    new THREE.MeshStandardMaterial({ color: 0x1e2e20, roughness: 0.9 }),
+    forestCount
+  );
+  const fCanopyHigh = new THREE.InstancedMesh(
+    new THREE.ConeGeometry(9.5, 22, 7),
+    new THREE.MeshStandardMaterial({ color: 0x263b28, roughness: 0.88 }),
+    forestCount
+  );
+  let placed = 0;
+  for (let i = 0; i < samples.length - 1 && placed < forestCount; i += 3) {
+    const s = samples[i];
+    const side = placed % 2 === 0 ? 1 : -1;
+    const offset = track.roadWidth / 2 + 48 + ((placed * 17) % 70);
+    const tx = s.x + s.nx * offset * side;
+    const tz = s.z + s.nz * offset * side;
+
+    // Ensure tree is not inside another road segment
+    let tooClose = false;
+    for (let j = 0; j < samples.length - 1; j += 6) {
+      const o = samples[j];
+      const dx = tx - o.x;
+      const dz = tz - o.z;
+      if (dx * dx + dz * dz < (track.roadWidth / 2 + 28) * (track.roadWidth / 2 + 28)) {
+        tooClose = true;
+        break;
+      }
+    }
+    if (tooClose) continue;
+
+    const scale = 0.85 + (placed % 4) * 0.18;
+    dummy.position.set(tx, 10 * scale, tz);
+    dummy.rotation.set(0, (placed * 1.1) % Math.PI, 0);
+    dummy.scale.setScalar(scale);
+    dummy.updateMatrix();
+    fTrunks.setMatrixAt(placed, dummy.matrix);
+
+    dummy.position.set(tx, 26 * scale, tz);
+    dummy.updateMatrix();
+    fCanopyLow.setMatrixAt(placed, dummy.matrix);
+
+    dummy.position.set(tx, 39 * scale, tz);
+    dummy.updateMatrix();
+    fCanopyHigh.setMatrixAt(placed, dummy.matrix);
+
+    placed += 1;
+  }
+  fTrunks.count = placed;
+  fCanopyLow.count = placed;
+  fCanopyHigh.count = placed;
+  group.add(fTrunks, fCanopyLow, fCanopyHigh);
 
   return {
     group,

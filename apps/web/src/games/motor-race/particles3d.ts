@@ -1,237 +1,360 @@
 import * as THREE from 'three';
 
-interface ParticleSlot {
-  mesh: THREE.Mesh;
-  vx: number;
-  vy: number;
-  vz: number;
-  life: number;
-  maxLife: number;
-  gravity: number;
-  growRate: number;
-  active: boolean;
-}
+const GPU_PARTICLE_VERT = /* glsl */ `
+  uniform float uTime;
+  attribute vec3 aVelocity;
+  attribute float aBirthTime;
+  attribute float aLife;
+  attribute float aSize;
+  attribute float aGravity;
+  attribute float aGrow;
+  attribute vec3 aColor;
+
+  varying float vAlpha;
+  varying vec3 vColor;
+
+  void main() {
+    float age = uTime - aBirthTime;
+    if (age < 0.0 || age > aLife || aLife <= 0.0) {
+      gl_Position = vec4(0.0, 0.0, -9999.0, 1.0);
+      gl_PointSize = 0.0;
+      vAlpha = 0.0;
+      vColor = aColor;
+      return;
+    }
+
+    float t = clamp(age / aLife, 0.0, 1.0);
+    vec3 pos = position + aVelocity * age;
+    pos.y = max(0.35, pos.y - 0.5 * aGravity * age * age);
+
+    vec4 mvPos = modelViewMatrix * vec4(pos, 1.0);
+    gl_Position = projectionMatrix * mvPos;
+
+    float sizeScale = max(0.15, 1.0 + aGrow * t);
+    gl_PointSize = clamp((aSize * sizeScale * 300.0) / max(1.0, -mvPos.z), 1.0, 64.0);
+
+    vAlpha = (1.0 - t) * (aGrow > 0.5 ? 0.52 : 0.95);
+    vColor = aColor;
+  }
+`;
+
+const GPU_PARTICLE_FRAG = /* glsl */ `
+  varying float vAlpha;
+  varying vec3 vColor;
+
+  void main() {
+    if (vAlpha <= 0.01) discard;
+    vec2 cxy = 2.0 * gl_PointCoord - 1.0;
+    float r2 = dot(cxy, cxy);
+    if (r2 > 1.0) discard;
+    float soft = exp(-r2 * 2.4);
+    gl_FragColor = vec4(vColor, vAlpha * soft);
+  }
+`;
 
 interface SkidSlot {
-  mesh: THREE.Mesh;
+  active: boolean;
   life: number;
   maxLife: number;
-  active: boolean;
+  x: number;
+  z: number;
+  angle: number;
 }
 
 interface StreakSlot {
-  mesh: THREE.Mesh;
-  vx: number;
-  vy: number;
-  vz: number;
+  active: boolean;
   life: number;
   maxLife: number;
-  active: boolean;
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vz: number;
+  angle: number;
 }
 
 export class ParticleSystem3D {
   readonly group = new THREE.Group();
-  private slots: ParticleSlot[] = [];
+
+  private readonly maxGpuParticles = 420;
+  private gpuCursor = 0;
+  private gpuTime = 0;
+  private readonly gpuGeo: THREE.BufferGeometry;
+  private readonly gpuMat: THREE.ShaderMaterial;
+  private readonly gpuPoints: THREE.Points;
+
+  private readonly posArr: Float32Array;
+  private readonly velArr: Float32Array;
+  private readonly birthArr: Float32Array;
+  private readonly lifeArr: Float32Array;
+  private readonly sizeArr: Float32Array;
+  private readonly gravArr: Float32Array;
+  private readonly growArr: Float32Array;
+  private readonly colArr: Float32Array;
+
+  private skidInst: THREE.InstancedMesh;
   private skidSlots: SkidSlot[] = [];
-  private streakSlots: StreakSlot[] = [];
   private skidCursor = 0;
 
-  private sharedGeo: THREE.SphereGeometry;
-  private skidGeo: THREE.PlaneGeometry;
-  private streakGeo: THREE.BoxGeometry;
+  private streakInst: THREE.InstancedMesh;
+  private streakSlots: StreakSlot[] = [];
+  private dummy = new THREE.Object3D();
 
-  constructor(poolSize = 180, skidPoolSize = 140, streakPoolSize = 28) {
-    this.sharedGeo = new THREE.SphereGeometry(0.9, 6, 6);
-    for (let i = 0; i < poolSize; i++) {
-      const mat = new THREE.MeshBasicMaterial({
-        color: 0x22d3ee,
-        transparent: true,
-        opacity: 0.9
-      });
-      const mesh = new THREE.Mesh(this.sharedGeo, mat);
-      mesh.visible = false;
-      this.group.add(mesh);
-      this.slots.push({
-        mesh,
-        vx: 0,
-        vy: 0,
-        vz: 0,
-        life: 0,
-        maxLife: 0.3,
-        gravity: 0,
-        growRate: 0,
-        active: false
-      });
-    }
+  constructor(skidPoolSize = 320, streakPoolSize = 36) {
+    // 1. GPU Shader Points Particle System (smoke, sparks, nitro)
+    this.posArr = new Float32Array(this.maxGpuParticles * 3);
+    this.velArr = new Float32Array(this.maxGpuParticles * 3);
+    this.birthArr = new Float32Array(this.maxGpuParticles);
+    this.lifeArr = new Float32Array(this.maxGpuParticles);
+    this.sizeArr = new Float32Array(this.maxGpuParticles);
+    this.gravArr = new Float32Array(this.maxGpuParticles);
+    this.growArr = new Float32Array(this.maxGpuParticles);
+    this.colArr = new Float32Array(this.maxGpuParticles * 3);
 
-    this.skidGeo = new THREE.PlaneGeometry(5.5, 2.4);
-    this.skidGeo.rotateX(-Math.PI / 2);
+    this.birthArr.fill(-100);
+
+    this.gpuGeo = new THREE.BufferGeometry();
+    this.gpuGeo.setAttribute('position', new THREE.BufferAttribute(this.posArr, 3));
+    this.gpuGeo.setAttribute('aVelocity', new THREE.BufferAttribute(this.velArr, 3));
+    this.gpuGeo.setAttribute('aBirthTime', new THREE.BufferAttribute(this.birthArr, 1));
+    this.gpuGeo.setAttribute('aLife', new THREE.BufferAttribute(this.lifeArr, 1));
+    this.gpuGeo.setAttribute('aSize', new THREE.BufferAttribute(this.sizeArr, 1));
+    this.gpuGeo.setAttribute('aGravity', new THREE.BufferAttribute(this.gravArr, 1));
+    this.gpuGeo.setAttribute('aGrow', new THREE.BufferAttribute(this.growArr, 1));
+    this.gpuGeo.setAttribute('aColor', new THREE.BufferAttribute(this.colArr, 3));
+
+    this.gpuMat = new THREE.ShaderMaterial({
+      vertexShader: GPU_PARTICLE_VERT,
+      fragmentShader: GPU_PARTICLE_FRAG,
+      uniforms: { uTime: { value: 0 } },
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.NormalBlending
+    });
+
+    this.gpuPoints = new THREE.Points(this.gpuGeo, this.gpuMat);
+    this.gpuPoints.frustumCulled = false;
+    this.group.add(this.gpuPoints);
+
+    // 2. Instanced Skid Mark Trail Renderer (1 draw call)
+    const skidGeo = new THREE.PlaneGeometry(5.2, 1.8);
+    skidGeo.rotateX(-Math.PI / 2);
+    const skidMat = new THREE.MeshBasicMaterial({
+      color: 0x0b0d11,
+      transparent: true,
+      opacity: 0.62,
+      depthWrite: false
+    });
+    this.skidInst = new THREE.InstancedMesh(skidGeo, skidMat, skidPoolSize);
+    this.skidInst.frustumCulled = false;
+    this.skidInst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+
     for (let i = 0; i < skidPoolSize; i++) {
-      const mat = new THREE.MeshBasicMaterial({
-        color: 0x090d14,
-        transparent: true,
-        opacity: 0.55,
-        depthWrite: false
-      });
-      const mesh = new THREE.Mesh(this.skidGeo, mat);
-      mesh.visible = false;
-      this.group.add(mesh);
       this.skidSlots.push({
-        mesh,
+        active: false,
         life: 0,
-        maxLife: 3.5,
-        active: false
+        maxLife: 4.0,
+        x: 0,
+        z: 0,
+        angle: 0
       });
+      this.dummy.scale.set(0, 0, 0);
+      this.dummy.updateMatrix();
+      this.skidInst.setMatrixAt(i, this.dummy.matrix);
     }
+    this.group.add(this.skidInst);
 
-    this.streakGeo = new THREE.BoxGeometry(10, 0.18, 0.18);
+    // 3. Instanced Motion-Blur Speed Streaks (1 draw call)
+    const streakGeo = new THREE.BoxGeometry(14, 0.16, 0.16);
+    const streakMat = new THREE.MeshBasicMaterial({
+      color: 0xdbeafe,
+      transparent: true,
+      opacity: 0.42,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false
+    });
+    this.streakInst = new THREE.InstancedMesh(streakGeo, streakMat, streakPoolSize);
+    this.streakInst.frustumCulled = false;
+    this.streakInst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+
     for (let i = 0; i < streakPoolSize; i++) {
-      const mat = new THREE.MeshBasicMaterial({
-        color: 0xe0f2fe,
-        transparent: true,
-        opacity: 0.5,
-        blending: THREE.AdditiveBlending,
-        depthWrite: false
-      });
-      const mesh = new THREE.Mesh(this.streakGeo, mat);
-      mesh.visible = false;
-      this.group.add(mesh);
       this.streakSlots.push({
-        mesh,
-        vx: 0,
-        vy: 0,
-        vz: 0,
+        active: false,
         life: 0,
-        maxLife: 0.22,
-        active: false
+        maxLife: 0.18,
+        x: 0,
+        y: 0,
+        z: 0,
+        vx: 0,
+        vz: 0,
+        angle: 0
       });
+      this.dummy.scale.set(0, 0, 0);
+      this.dummy.updateMatrix();
+      this.streakInst.setMatrixAt(i, this.dummy.matrix);
     }
+    this.group.add(this.streakInst);
+  }
+
+  private emitGpuParticle(
+    x: number,
+    y: number,
+    z: number,
+    vx: number,
+    vy: number,
+    vz: number,
+    life: number,
+    size: number,
+    gravity: number,
+    grow: number,
+    r: number,
+    g: number,
+    b: number
+  ): void {
+    const idx = this.gpuCursor;
+    this.gpuCursor = (this.gpuCursor + 1) % this.maxGpuParticles;
+
+    const i3 = idx * 3;
+    this.posArr[i3] = x;
+    this.posArr[i3 + 1] = y;
+    this.posArr[i3 + 2] = z;
+
+    this.velArr[i3] = vx;
+    this.velArr[i3 + 1] = vy;
+    this.velArr[i3 + 2] = vz;
+
+    this.birthArr[idx] = this.gpuTime;
+    this.lifeArr[idx] = life;
+    this.sizeArr[idx] = size;
+    this.gravArr[idx] = gravity;
+    this.growArr[idx] = grow;
+
+    this.colArr[i3] = r;
+    this.colArr[i3 + 1] = g;
+    this.colArr[i3 + 2] = b;
+
+    this.gpuGeo.attributes.position.needsUpdate = true;
+    this.gpuGeo.attributes.aVelocity.needsUpdate = true;
+    this.gpuGeo.attributes.aBirthTime.needsUpdate = true;
+    this.gpuGeo.attributes.aLife.needsUpdate = true;
+    this.gpuGeo.attributes.aSize.needsUpdate = true;
+    this.gpuGeo.attributes.aGravity.needsUpdate = true;
+    this.gpuGeo.attributes.aGrow.needsUpdate = true;
+    this.gpuGeo.attributes.aColor.needsUpdate = true;
   }
 
   spawnNitroTrail(x: number, y: number, z: number, angle: number): void {
-    const slot = this.slots.find((s) => !s.active);
-    if (!slot) return;
-
-    const spread = (Math.random() - 0.5) * 0.4;
+    const spread = (Math.random() - 0.5) * 0.35;
     const exhaustAngle = angle + Math.PI + spread;
-    const speed = 45 + Math.random() * 40;
-
-    slot.active = true;
-    slot.life = 0;
-    slot.maxLife = 0.24;
-    slot.gravity = 0;
-    slot.growRate = -0.7;
-    slot.vx = Math.cos(exhaustAngle) * speed;
-    slot.vy = 4 + Math.random() * 8;
-    slot.vz = Math.sin(exhaustAngle) * speed;
-
-    slot.mesh.position.set(x, y, z);
-    slot.mesh.scale.setScalar(1.3);
-    const mat = slot.mesh.material as THREE.MeshBasicMaterial;
-    mat.color.setHex(Math.random() > 0.35 ? 0x22d3ee : 0xf97316);
-    mat.opacity = 0.9;
-    slot.mesh.visible = true;
+    const speed = 42 + Math.random() * 35;
+    const isCyan = Math.random() > 0.3;
+    this.emitGpuParticle(
+      x,
+      y,
+      z,
+      Math.cos(exhaustAngle) * speed,
+      3 + Math.random() * 6,
+      Math.sin(exhaustAngle) * speed,
+      0.24,
+      2.6,
+      0,
+      -0.6,
+      isCyan ? 0.15 : 0.98,
+      isCyan ? 0.82 : 0.5,
+      isCyan ? 0.98 : 0.1
+    );
   }
 
   spawnDriftSmoke(x: number, z: number): void {
-    const slot = this.slots.find((s) => !s.active);
-    if (!slot) return;
-
-    slot.active = true;
-    slot.life = 0;
-    slot.maxLife = 0.48 + Math.random() * 0.2;
-    slot.gravity = -14; // gently rises
-    slot.growRate = 2.6;
-    slot.vx = (Math.random() - 0.5) * 18;
-    slot.vy = 10 + Math.random() * 12;
-    slot.vz = (Math.random() - 0.5) * 18;
-
-    slot.mesh.position.set(x, 1.4, z);
-    slot.mesh.scale.setScalar(1.4);
-    const mat = slot.mesh.material as THREE.MeshBasicMaterial;
-    mat.color.setHex(0xcbd5e1);
-    mat.opacity = 0.45;
-    slot.mesh.visible = true;
+    for (let k = 0; k < 2; k++) {
+      this.emitGpuParticle(
+        x + (Math.random() - 0.5) * 2.5,
+        1.2,
+        z + (Math.random() - 0.5) * 2.5,
+        (Math.random() - 0.5) * 16,
+        10 + Math.random() * 14,
+        (Math.random() - 0.5) * 16,
+        0.55 + Math.random() * 0.25,
+        3.2,
+        -12,
+        2.8,
+        0.78,
+        0.82,
+        0.88
+      );
+    }
   }
 
   spawnDriftSparks(x: number, z: number, angle: number, driftCharge: number): void {
     const isSuper = driftCharge >= 60;
-    const count = isSuper ? 3 : 2;
-    let spawned = 0;
-
-    for (const slot of this.slots) {
-      if (slot.active) continue;
-      const spread = (Math.random() - 0.5) * 0.9;
+    const count = isSuper ? 4 : 2;
+    for (let i = 0; i < count; i++) {
+      const spread = (Math.random() - 0.5) * 0.85;
       const backAngle = angle + Math.PI + spread;
       const speed = 35 + Math.random() * 55;
-
-      slot.active = true;
-      slot.life = 0;
-      slot.maxLife = 0.22 + Math.random() * 0.12;
-      slot.gravity = 130;
-      slot.growRate = -0.6;
-      slot.vx = Math.cos(backAngle) * speed;
-      slot.vy = 18 + Math.random() * 32;
-      slot.vz = Math.sin(backAngle) * speed;
-
-      slot.mesh.position.set(x, 1.5, z);
-      slot.mesh.scale.setScalar(0.65);
-      const mat = slot.mesh.material as THREE.MeshBasicMaterial;
-      mat.color.setHex(
-        isSuper
-          ? Math.random() > 0.35
-            ? 0x38bdf8
-            : 0xf8fafc
-          : Math.random() > 0.4
-            ? 0xf97316
-            : 0xfacc15
+      this.emitGpuParticle(
+        x,
+        1.4,
+        z,
+        Math.cos(backAngle) * speed,
+        16 + Math.random() * 28,
+        Math.sin(backAngle) * speed,
+        0.24 + Math.random() * 0.12,
+        1.5,
+        130,
+        -0.5,
+        isSuper ? 0.25 : 0.98,
+        isSuper ? 0.78 : 0.62,
+        isSuper ? 1.0 : 0.15
       );
-      mat.opacity = 1;
-      slot.mesh.visible = true;
-
-      spawned += 1;
-      if (spawned >= count) break;
     }
   }
 
-  spawnSparkBurst(x: number, y: number, z: number, count = 16): void {
-    let spawned = 0;
-    for (const slot of this.slots) {
-      if (slot.active) continue;
+  spawnSparkBurst(x: number, y: number, z: number, count = 18): void {
+    for (let i = 0; i < count; i++) {
       const theta = Math.random() * Math.PI * 2;
-      const speed = 40 + Math.random() * 85;
+      const speed = 38 + Math.random() * 82;
+      this.emitGpuParticle(
+        x,
+        y,
+        z,
+        Math.cos(theta) * speed,
+        28 + Math.random() * 55,
+        Math.sin(theta) * speed,
+        0.36 + Math.random() * 0.18,
+        1.8,
+        165,
+        -0.6,
+        0.98,
+        0.65 + Math.random() * 0.3,
+        0.12
+      );
+    }
+  }
+
+  /**
+   * Draws center rear-tire mark + dual-edge rubber skid marks when drifting/braking.
+   */
+  spawnSkidMark(x: number, z: number, angle: number, dualEdge = false): void {
+    const emitAt = (px: number, pz: number) => {
+      const idx = this.skidCursor;
+      this.skidCursor = (this.skidCursor + 1) % this.skidSlots.length;
+      const slot = this.skidSlots[idx];
       slot.active = true;
       slot.life = 0;
-      slot.maxLife = 0.38 + Math.random() * 0.18;
-      slot.gravity = 160;
-      slot.growRate = -0.7;
-      slot.vx = Math.cos(theta) * speed;
-      slot.vy = 35 + Math.random() * 65;
-      slot.vz = Math.sin(theta) * speed;
+      slot.maxLife = 4.2;
+      slot.x = px;
+      slot.z = pz;
+      slot.angle = angle;
+    };
 
-      slot.mesh.position.set(x, y, z);
-      slot.mesh.scale.setScalar(0.85);
-      const mat = slot.mesh.material as THREE.MeshBasicMaterial;
-      mat.color.setHex(Math.random() > 0.4 ? 0xfacc15 : 0xf97316);
-      mat.opacity = 1;
-      slot.mesh.visible = true;
-
-      spawned += 1;
-      if (spawned >= count) break;
+    emitAt(x, z);
+    if (dualEdge) {
+      const rx = -Math.sin(angle) * 2.2;
+      const rz = Math.cos(angle) * 2.2;
+      emitAt(x + rx, z + rz);
+      emitAt(x - rx, z - rz);
     }
-  }
-
-  spawnSkidMark(x: number, z: number, angle: number): void {
-    const slot = this.skidSlots[this.skidCursor];
-    this.skidCursor = (this.skidCursor + 1) % this.skidSlots.length;
-
-    slot.active = true;
-    slot.life = 0;
-    slot.maxLife = 3.5;
-    slot.mesh.position.set(x, 0.08, z);
-    slot.mesh.rotation.y = -angle;
-    (slot.mesh.material as THREE.MeshBasicMaterial).opacity = 0.52;
-    slot.mesh.visible = true;
   }
 
   spawnSpeedStreak(
@@ -248,93 +371,83 @@ export class ParticleSystem3D {
     const fz = Math.sin(angle);
     const rx = -fz;
     const rz = fx;
-
-    const sideOffset = (Math.random() > 0.5 ? 1 : -1) * (10 + Math.random() * 18);
+    const sideOffset = (Math.random() > 0.5 ? 1 : -1) * (10 + Math.random() * 20);
     const heightOffset = -4 + Math.random() * 14;
-    const ahead = 42 + Math.random() * 24;
+    const ahead = 44 + Math.random() * 24;
 
     slot.active = true;
     slot.life = 0;
-    slot.maxLife = 0.2;
-    slot.vx = -fx * 280;
-    slot.vy = 0;
-    slot.vz = -fz * 280;
-
-    slot.mesh.position.set(
-      camX + fx * ahead + rx * sideOffset,
-      Math.max(2, camY + heightOffset),
-      camZ + fz * ahead + rz * sideOffset
-    );
-    slot.mesh.rotation.y = -angle;
-    const mat = slot.mesh.material as THREE.MeshBasicMaterial;
-    mat.color.setHex(isBoosting ? 0x67e8f9 : 0xe2e8f0);
-    mat.opacity = isBoosting ? 0.65 : 0.35;
-    slot.mesh.visible = true;
+    slot.maxLife = isBoosting ? 0.16 : 0.22;
+    slot.x = camX + fx * ahead + rx * sideOffset;
+    slot.y = Math.max(2, camY + heightOffset);
+    slot.z = camZ + fz * ahead + rz * sideOffset;
+    slot.vx = -fx * (isBoosting ? 340 : 250);
+    slot.vz = -fz * (isBoosting ? 340 : 250);
+    slot.angle = angle;
   }
 
   update(dt: number): void {
-    for (const slot of this.slots) {
-      if (!slot.active) continue;
-      slot.life += dt;
-      if (slot.life >= slot.maxLife) {
-        slot.active = false;
-        slot.mesh.visible = false;
+    this.gpuTime += dt;
+    this.gpuMat.uniforms.uTime.value = this.gpuTime;
+
+    let skidDirty = false;
+    for (let i = 0; i < this.skidSlots.length; i++) {
+      const s = this.skidSlots[i];
+      if (!s.active) continue;
+      skidDirty = true;
+      s.life += dt;
+      if (s.life >= s.maxLife) {
+        s.active = false;
+        this.dummy.scale.set(0, 0, 0);
+        this.dummy.updateMatrix();
+        this.skidInst.setMatrixAt(i, this.dummy.matrix);
         continue;
       }
-
-      slot.vy -= slot.gravity * dt;
-      slot.mesh.position.x += slot.vx * dt;
-      slot.mesh.position.y = Math.max(0.5, slot.mesh.position.y + slot.vy * dt);
-      slot.mesh.position.z += slot.vz * dt;
-
-      const t = slot.life / slot.maxLife;
-      const mat = slot.mesh.material as THREE.MeshBasicMaterial;
-      mat.opacity = (1 - t) * (slot.growRate > 0 ? 0.45 : 1);
-      const scale = Math.max(0.2, 1.1 + slot.growRate * t);
-      slot.mesh.scale.setScalar(scale);
+      const scale = Math.max(0.05, 1 - s.life / s.maxLife);
+      this.dummy.position.set(s.x, 0.08, s.z);
+      this.dummy.rotation.set(0, -s.angle, 0);
+      this.dummy.scale.set(1, 1, scale);
+      this.dummy.updateMatrix();
+      this.skidInst.setMatrixAt(i, this.dummy.matrix);
+    }
+    if (skidDirty) {
+      this.skidInst.instanceMatrix.needsUpdate = true;
     }
 
-    for (const skid of this.skidSlots) {
-      if (!skid.active) continue;
-      skid.life += dt;
-      if (skid.life >= skid.maxLife) {
-        skid.active = false;
-        skid.mesh.visible = false;
+    let streakDirty = false;
+    for (let i = 0; i < this.streakSlots.length; i++) {
+      const s = this.streakSlots[i];
+      if (!s.active) continue;
+      streakDirty = true;
+      s.life += dt;
+      if (s.life >= s.maxLife) {
+        s.active = false;
+        this.dummy.scale.set(0, 0, 0);
+        this.dummy.updateMatrix();
+        this.streakInst.setMatrixAt(i, this.dummy.matrix);
         continue;
       }
-      const t = skid.life / skid.maxLife;
-      (skid.mesh.material as THREE.MeshBasicMaterial).opacity = 0.52 * (1 - t);
+      s.x += s.vx * dt;
+      s.z += s.vz * dt;
+      const scale = Math.max(0.1, 1 - s.life / s.maxLife);
+      this.dummy.position.set(s.x, s.y, s.z);
+      this.dummy.rotation.set(0, -s.angle, 0);
+      this.dummy.scale.set(scale, 1, 1);
+      this.dummy.updateMatrix();
+      this.streakInst.setMatrixAt(i, this.dummy.matrix);
     }
-
-    for (const streak of this.streakSlots) {
-      if (!streak.active) continue;
-      streak.life += dt;
-      if (streak.life >= streak.maxLife) {
-        streak.active = false;
-        streak.mesh.visible = false;
-        continue;
-      }
-      streak.mesh.position.x += streak.vx * dt;
-      streak.mesh.position.z += streak.vz * dt;
-      const t = streak.life / streak.maxLife;
-      (streak.mesh.material as THREE.MeshBasicMaterial).opacity = 0.55 * (1 - t);
+    if (streakDirty) {
+      this.streakInst.instanceMatrix.needsUpdate = true;
     }
   }
 
   dispose(): void {
-    this.sharedGeo.dispose();
-    this.skidGeo.dispose();
-    this.streakGeo.dispose();
-    for (const slot of this.slots) {
-      (slot.mesh.material as THREE.Material).dispose();
-    }
-    for (const skid of this.skidSlots) {
-      (skid.mesh.material as THREE.Material).dispose();
-    }
-    for (const streak of this.streakSlots) {
-      (streak.mesh.material as THREE.Material).dispose();
-    }
-    this.slots = [];
+    this.gpuGeo.dispose();
+    this.gpuMat.dispose();
+    this.skidInst.geometry.dispose();
+    (this.skidInst.material as THREE.Material).dispose();
+    this.streakInst.geometry.dispose();
+    (this.streakInst.material as THREE.Material).dispose();
     this.skidSlots = [];
     this.streakSlots = [];
   }
