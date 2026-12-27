@@ -1,7 +1,7 @@
 'use client';
 
 import { useRef } from 'react';
-import { ChevronLeft, ChevronRight, Flame, ArrowUp, Octagon } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Flame, ArrowUp, Octagon, Wind } from 'lucide-react';
 import type { PlayerInput } from '@gamehub/shared';
 
 export type TouchInputState = Omit<PlayerInput, 'seq'>;
@@ -30,7 +30,8 @@ export function TouchControls({
     throttle: false,
     brake: false,
     steer: 0,
-    boost: false
+    boost: false,
+    drift: false
   });
 
   function updateState(patch: Partial<TouchInputState>) {
@@ -74,8 +75,23 @@ export function TouchControls({
         </button>
       </div>
 
-      {/* Right: Brake, Boost, Throttle */}
-      <div className="pointer-events-auto flex select-none items-end gap-3 touch-none">
+      {/* Right: Drift, Brake, Boost, Throttle */}
+      <div className="pointer-events-auto flex select-none items-end gap-2.5 touch-none">
+        <button
+          type="button"
+          onPointerDown={() => updateState({ drift: true })}
+          onPointerUp={() => updateState({ drift: false })}
+          onPointerLeave={() => updateState({ drift: false })}
+          onPointerCancel={() => updateState({ drift: false })}
+          className="flex h-14 w-14 flex-col items-center justify-center rounded-2xl border border-cyan-500/40 bg-slate-900/75 text-cyan-300 backdrop-blur-md active:scale-95 active:bg-cyan-600/80 active:text-white"
+          aria-label="Drift"
+        >
+          <Wind className="h-5 w-5" />
+          <span className="mt-0.5 text-[9px] font-bold uppercase tracking-wider">
+            Drift
+          </span>
+        </button>
+
         <button
           type="button"
           onPointerDown={() => updateState({ brake: true })}

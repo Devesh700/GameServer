@@ -48,6 +48,8 @@ interface HudSnapshot {
   boostFuel: number;
   phase: RoomPhase;
   countdown: number;
+  isDrifting?: boolean;
+  driftCharge?: number;
 }
 
 function formatOrdinal(n: number): string {
@@ -106,7 +108,8 @@ function GameRoomContent() {
     throttle: false,
     brake: false,
     steer: 0,
-    boost: false
+    boost: false,
+    drift: false
   });
 
   useEffect(() => {
@@ -430,6 +433,32 @@ function GameRoomContent() {
                   />
                 </div>
               </div>
+              {hud.isDrifting && (
+                <>
+                  <div className="h-5 w-px bg-slate-800" />
+                  <span
+                    className={`rounded-full px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wider ${
+                      (hud.driftCharge ?? 0) >= 45
+                        ? 'bg-amber-500/25 text-amber-300'
+                        : 'bg-cyan-500/20 text-cyan-300'
+                    }`}
+                  >
+                    {(hud.driftCharge ?? 0) >= 45 ? 'Mini-Turbo!' : 'Drifting'}
+                  </span>
+                </>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Desktop Keyboard Hint */}
+        {connectionState === 'connected' && (
+          <div className="pointer-events-none absolute inset-x-0 bottom-3 z-10 hidden justify-center md:flex">
+            <div className="rounded-full border border-slate-800/80 bg-slate-950/70 px-4 py-1 text-[11px] font-medium text-slate-400 backdrop-blur-md">
+              <span className="text-slate-200">WASD / Arrows</span> Drive •{' '}
+              <span className="text-slate-200">Space</span> Boost •{' '}
+              <span className="text-cyan-300">Shift</span> or{' '}
+              <span className="text-cyan-300">Brake + Steer</span> Drift
             </div>
           </div>
         )}
