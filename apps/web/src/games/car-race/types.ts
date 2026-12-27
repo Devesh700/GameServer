@@ -37,7 +37,7 @@ export interface CarRaceCallbacks {
 
 export interface CarRaceMountOptions {
   container: HTMLElement;
-  room: Room;
+  room: Room | null;
   touchInputRef?: { current: TouchInputState };
   callbacks?: CarRaceCallbacks;
   mapId?: MapId;

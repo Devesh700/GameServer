@@ -1,11 +1,11 @@
 import * as THREE from 'three';
-import type { TrackConfig } from '@gamehub/shared';
+import type { TrackConfig, Vec2 } from '@gamehub/shared';
 
 export type CarRaceMapId = 'coastal-highway' | 'alpine-pass' | 'city-circuit';
 
 export interface MapAtmosphere {
-  skyTop: string;
-  skyHorizon: string;
+  skyTop: THREE.Color;
+  skyHorizon: THREE.Color;
   fogColor: number;
   sunColor: number;
   sunIntensity: number;
@@ -26,51 +26,58 @@ export interface Track3DAssets {
 }
 
 let cachedAsphaltAlbedo: THREE.CanvasTexture | null = null;
+let cachedAsphaltBump: THREE.CanvasTexture | null = null;
 let cachedAsphaltRoughness: THREE.CanvasTexture | null = null;
 let cachedGrassAlbedo: THREE.CanvasTexture | null = null;
 
 export function getMapAtmosphere(mapId: CarRaceMapId): MapAtmosphere {
+  // Moonlit twilight/night atmosphere so headlights, taillights & clearcoat shine
   switch (mapId) {
     case 'coastal-highway':
       return {
-        skyTop: '#4e84b8',
-        skyHorizon: '#c5d9ea',
-        fogColor: 0xc0d4e5,
-        sunColor: 0xfff5e4,
-        sunIntensity: 1.85,
-        hemiSky: 0xa6c8e8,
-        hemiGround: 0x5c5446
+        skyTop: new THREE.Color(0x060c1a),
+        skyHorizon: new THREE.Color(0x162642),
+        fogColor: 0x132238,
+        sunColor: 0xb8d0f0,
+        sunIntensity: 1.25,
+        hemiSky: 0x4b6a96,
+        hemiGround: 0x1b222c
       };
     case 'alpine-pass':
       return {
-        skyTop: '#5b7fa6',
-        skyHorizon: '#c8d6e2',
-        fogColor: 0xc2d1de,
-        sunColor: 0xfff2dc,
-        sunIntensity: 1.75,
-        hemiSky: 0xa8c0d8,
-        hemiGround: 0x3b4935
+        skyTop: new THREE.Color(0x070e1c),
+        skyHorizon: new THREE.Color(0x1b2c44),
+        fogColor: 0x17263a,
+        sunColor: 0xc2d8f5,
+        sunIntensity: 1.2,
+        hemiSky: 0x526f99,
+        hemiGround: 0x1a241f
       };
     case 'city-circuit':
     default:
       return {
-        skyTop: '#6c849e',
-        skyHorizon: '#b8c4d0',
-        fogColor: 0xb4c0cc,
-        sunColor: 0xfff0db,
-        sunIntensity: 1.65,
-        hemiSky: 0x9ab0c7,
-        hemiGround: 0x3a3d42
+        skyTop: new THREE.Color(0x080d18),
+        skyHorizon: new THREE.Color(0x1a2538),
+        fogColor: 0x152030,
+        sunColor: 0xc4d4eb,
+        sunIntensity: 1.2,
+        hemiSky: 0x4d6487,
+        hemiGround: 0x1c1f24
       };
   }
 }
 
 function getAsphaltTextures(): {
   map: THREE.CanvasTexture;
+  bumpMap: THREE.CanvasTexture;
   roughnessMap: THREE.CanvasTexture;
 } {
-  if (cachedAsphaltAlbedo && cachedAsphaltRoughness) {
-    return { map: cachedAsphaltAlbedo, roughnessMap: cachedAsphaltRoughness };
+  if (cachedAsphaltAlbedo && cachedAsphaltBump && cachedAsphaltRoughness) {
+    return {
+      map: cachedAsphaltAlbedo,
+      bumpMap: cachedAsphaltBump,
+      roughnessMap: cachedAsphaltRoughness
+    };
   }
 
   const size = 256;
@@ -79,23 +86,30 @@ function getAsphaltTextures(): {
   albedoCanvas.height = size;
   const aCtx = albedoCanvas.getContext('2d');
 
+  const bumpCanvas = document.createElement('canvas');
+  bumpCanvas.width = size;
+  bumpCanvas.height = size;
+  const bCtx = bumpCanvas.getContext('2d');
+
   const roughCanvas = document.createElement('canvas');
   roughCanvas.width = size;
   roughCanvas.height = size;
   const rCtx = roughCanvas.getContext('2d');
 
-  if (aCtx && rCtx) {
-    aCtx.fillStyle = '#2b2e33';
+  if (aCtx && bCtx && rCtx) {
+    aCtx.fillStyle = '#26292e';
     aCtx.fillRect(0, 0, size, size);
-    rCtx.fillStyle = '#c4c4c4';
+    bCtx.fillStyle = '#808080';
+    bCtx.fillRect(0, 0, size, size);
+    rCtx.fillStyle = '#bdbdbd';
     rCtx.fillRect(0, 0, size, size);
 
     // Subtle longitudinal tire-wear grooves
-    aCtx.fillStyle = 'rgba(18, 20, 24, 0.32)';
+    aCtx.fillStyle = 'rgba(14, 16, 20, 0.36)';
     aCtx.fillRect(46, 0, 38, size);
     aCtx.fillRect(172, 0, 38, size);
 
-    rCtx.fillStyle = '#9c9c9c';
+    rCtx.fillStyle = '#8e8e8e';
     rCtx.fillRect(46, 0, 38, size);
     rCtx.fillRect(172, 0, 38, size);
 
@@ -105,14 +119,18 @@ function getAsphaltTextures(): {
       return (seed - 1) / 2147483646;
     };
 
-    for (let i = 0; i < 4500; i++) {
+    for (let i = 0; i < 4800; i++) {
       const x = Math.floor(rand() * size);
       const y = Math.floor(rand() * size);
-      const v = Math.floor(34 + rand() * 26);
-      aCtx.fillStyle = `rgb(${v},${v + 2},${v + 4})`;
+      const v = Math.floor(28 + rand() * 26);
+      aCtx.fillStyle = `rgb(${v},${v + 2},${v + 5})`;
       aCtx.fillRect(x, y, 2, 2);
 
-      const rv = Math.floor(150 + rand() * 90);
+      const bv = Math.floor(90 + rand() * 95);
+      bCtx.fillStyle = `rgb(${bv},${bv},${bv})`;
+      bCtx.fillRect(x, y, 2, 2);
+
+      const rv = Math.floor(140 + rand() * 95);
       rCtx.fillStyle = `rgb(${rv},${rv},${rv})`;
       rCtx.fillRect(x, y, 2, 2);
     }
@@ -122,13 +140,18 @@ function getAsphaltTextures(): {
   map.wrapS = THREE.RepeatWrapping;
   map.wrapT = THREE.RepeatWrapping;
 
+  const bumpMap = new THREE.CanvasTexture(bumpCanvas);
+  bumpMap.wrapS = THREE.RepeatWrapping;
+  bumpMap.wrapT = THREE.RepeatWrapping;
+
   const roughnessMap = new THREE.CanvasTexture(roughCanvas);
   roughnessMap.wrapS = THREE.RepeatWrapping;
   roughnessMap.wrapT = THREE.RepeatWrapping;
 
   cachedAsphaltAlbedo = map;
+  cachedAsphaltBump = bumpMap;
   cachedAsphaltRoughness = roughnessMap;
-  return { map, roughnessMap };
+  return { map, bumpMap, roughnessMap };
 }
 
 function getGrassTexture(): THREE.CanvasTexture {
@@ -139,7 +162,7 @@ function getGrassTexture(): THREE.CanvasTexture {
   canvas.height = size;
   const ctx = canvas.getContext('2d');
   if (ctx) {
-    ctx.fillStyle = '#3b4935';
+    ctx.fillStyle = '#253124';
     ctx.fillRect(0, 0, size, size);
 
     let seed = 4242;
@@ -150,8 +173,8 @@ function getGrassTexture(): THREE.CanvasTexture {
     for (let i = 0; i < 3600; i++) {
       const x = Math.floor(rand() * size);
       const y = Math.floor(rand() * size);
-      const g = Math.floor(58 + rand() * 22);
-      ctx.fillStyle = `rgb(${Math.floor(g * 0.78)},${g},${Math.floor(g * 0.7)})`;
+      const g = Math.floor(38 + rand() * 18);
+      ctx.fillStyle = `rgb(${Math.floor(g * 0.78)},${g},${Math.floor(g * 0.72)})`;
       ctx.fillRect(x, y, 2, 2);
     }
   }
@@ -163,9 +186,44 @@ function getGrassTexture(): THREE.CanvasTexture {
   return tex;
 }
 
-/**
- * Builds a closed ribbon BufferGeometry along a CatmullRomCurve3 spline.
- */
+function pointToSegmentDistSq(p: Vec2, a: Vec2, b: Vec2): number {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq === 0) {
+    const px = p.x - a.x;
+    const py = p.y - a.y;
+    return px * px + py * py;
+  }
+  const t = Math.max(
+    0,
+    Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq)
+  );
+  const projX = a.x + t * dx;
+  const projY = a.y + t * dy;
+  const distX = p.x - projX;
+  const distY = p.y - projY;
+  return distX * distX + distY * distY;
+}
+
+function isNearRoad(
+  x: number,
+  z: number,
+  waypoints: Vec2[],
+  minDist: number
+): boolean {
+  const minDistSq = minDist * minDist;
+  const p = { x, y: z };
+  for (let i = 0; i < waypoints.length; i++) {
+    const a = waypoints[i];
+    const b = waypoints[(i + 1) % waypoints.length];
+    if (pointToSegmentDistSq(p, a, b) < minDistSq) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function buildSplineRibbon(
   curve: THREE.CatmullRomCurve3,
   segments: number,
@@ -236,16 +294,20 @@ export function buildTrack3D(
   const { worldWidth, worldHeight, roadWidth, waypoints, checkpoints, boostPads } =
     track;
   const atmosphere = getMapAtmosphere(mapId);
-  const { map: asphaltMap, roughnessMap: asphaltRough } = getAsphaltTextures();
+  const {
+    map: asphaltMap,
+    bumpMap: asphaltBump,
+    roughnessMap: asphaltRough
+  } = getAsphaltTextures();
   const grassMap = getGrassTexture();
 
-  // 1. Base Ground Plane (map-appropriate terrain tint)
+  // 1. Base Ground Plane
   const groundColor =
     mapId === 'coastal-highway'
-      ? 0xa89b7e
+      ? 0x6e6656
       : mapId === 'alpine-pass'
-        ? 0x3b4935
-        : 0x364136;
+        ? 0x253124
+        : 0x242a26;
 
   const groundGeo = new THREE.PlaneGeometry(worldWidth + 2800, worldHeight + 2800);
   const groundMat = new THREE.MeshStandardMaterial({
@@ -262,12 +324,12 @@ export function buildTrack3D(
 
   // 2. Concrete Jersey Barriers around outer perimeter
   const jerseyMat = new THREE.MeshStandardMaterial({
-    color: 0x888c91,
+    color: 0x6e7278,
     roughness: 0.85,
     metalness: 0.05
   });
   const jerseyCapMat = new THREE.MeshStandardMaterial({
-    color: 0x70747a,
+    color: 0x575b61,
     roughness: 0.88
   });
 
@@ -298,12 +360,11 @@ export function buildTrack3D(
     group.add(cap);
   }
 
-  // 3. Smooth CatmullRomCurve3 Spline Track
+  // 3. Smooth CatmullRomCurve3 Spline Track with Multi-Channel Asphalt
   const curvePts = waypoints.map((wp) => new THREE.Vector3(wp.x, 0, wp.y));
   const curve = new THREE.CatmullRomCurve3(curvePts, true, 'centripetal', 0.5);
   const splineSegments = 220;
 
-  // Gravel shoulder ribbon
   const gravelGeo = buildSplineRibbon(
     curve,
     splineSegments,
@@ -312,7 +373,7 @@ export function buildTrack3D(
     120
   );
   const gravelMat = new THREE.MeshStandardMaterial({
-    color: mapId === 'coastal-highway' ? 0x8f826b : 0x5c5449,
+    color: mapId === 'coastal-highway' ? 0x6b6150 : 0x453f37,
     roughness: 0.96,
     metalness: 0.02
   });
@@ -320,7 +381,6 @@ export function buildTrack3D(
   gravelMesh.receiveShadow = true;
   group.add(gravelMesh);
 
-  // Alternating Red/White Curb ribbon
   const curbGeo = buildSplineRibbon(
     curve,
     splineSegments,
@@ -337,7 +397,6 @@ export function buildTrack3D(
   curbMesh.receiveShadow = true;
   group.add(curbMesh);
 
-  // Weathered Charcoal Tarmac ribbon
   const roadGeo = buildSplineRibbon(
     curve,
     splineSegments,
@@ -348,20 +407,22 @@ export function buildTrack3D(
   const asphaltMat = new THREE.MeshStandardMaterial({
     color: 0xffffff,
     map: asphaltMap,
+    bumpMap: asphaltBump,
+    bumpScale: 0.35,
     roughnessMap: asphaltRough,
-    roughness: 0.72,
-    metalness: 0.12,
-    envMapIntensity: 0.75
+    roughness: 0.68,
+    metalness: 0.14,
+    envMapIntensity: 0.85
   });
   const roadMesh = new THREE.Mesh(roadGeo, asphaltMat);
   roadMesh.receiveShadow = true;
   group.add(roadMesh);
 
-  // Instanced Center Dashed Lane Markings along spline
+  // Instanced Center Dashed Lane Markings
   const dashCount = 96;
   const dashInst = new THREE.InstancedMesh(
     new THREE.PlaneGeometry(18, 3.2),
-    new THREE.MeshStandardMaterial({ color: 0xb8bcc2, roughness: 0.85 }),
+    new THREE.MeshStandardMaterial({ color: 0xa6abb2, roughness: 0.82 }),
     dashCount
   );
   const dummy = new THREE.Object3D();
@@ -417,12 +478,12 @@ export function buildTrack3D(
     const archSpan = roadWidth + 36;
     const archHeight = 66;
     const steelMat = new THREE.MeshStandardMaterial({
-      color: 0x6c737d,
-      metalness: 0.76,
-      roughness: 0.34
+      color: 0x5c636d,
+      metalness: 0.78,
+      roughness: 0.32
     });
     const bannerMat = new THREE.MeshStandardMaterial({
-      color: 0x22262b,
+      color: 0x1e2228,
       roughness: 0.65
     });
 
@@ -461,15 +522,15 @@ export function buildTrack3D(
   // 5. Realistic Painted Tarmac Boost Pads
   const boostPadVisuals: BoostPadVisual[] = [];
   const padPlateMat = new THREE.MeshStandardMaterial({
-    color: 0x3f434a,
-    roughness: 0.5,
+    color: 0x353940,
+    roughness: 0.48,
     metalness: 0.45
   });
   const chevronMat = new THREE.MeshStandardMaterial({
     color: 0xd97706,
-    emissive: 0x92400e,
-    emissiveIntensity: 0.35,
-    roughness: 0.4
+    emissive: 0xb45309,
+    emissiveIntensity: 0.7,
+    roughness: 0.35
   });
 
   for (const pad of boostPads) {
@@ -496,26 +557,78 @@ export function buildTrack3D(
     boostPadVisuals.push({ group: padGroup, chevron });
   }
 
-  // 6. Map-Specific Environments
+  // 6. GPU-Instanced Dense Realistic Roadside Forest (trunks + multi-tier canopies)
+  const forestCoords: Array<{ x: number; z: number; scale: number }> = [];
+  let treeSeed = 9001;
+  const tRand = () => {
+    treeSeed = (treeSeed * 16807) % 2147483647;
+    return (treeSeed - 1) / 2147483646;
+  };
+  for (let i = 0; i < 160 && forestCoords.length < 56; i++) {
+    const tx = 65 + tRand() * (worldWidth - 130);
+    const tz = 65 + tRand() * (worldHeight - 130);
+    if (!isNearRoad(tx, tz, waypoints, roadWidth * 0.88)) {
+      forestCoords.push({ x: tx, z: tz, scale: 0.75 + tRand() * 0.55 });
+    }
+  }
+
+  if (forestCoords.length > 0) {
+    const trunkInst = new THREE.InstancedMesh(
+      new THREE.CylinderGeometry(2.6, 4.0, 24, 7),
+      new THREE.MeshStandardMaterial({ color: 0x3b2e22, roughness: 0.92 }),
+      forestCoords.length
+    );
+    const lowerCanopyInst = new THREE.InstancedMesh(
+      new THREE.ConeGeometry(17, 30, 8),
+      new THREE.MeshStandardMaterial({ color: 0x1e3521, roughness: 0.88 }),
+      forestCoords.length
+    );
+    const upperCanopyInst = new THREE.InstancedMesh(
+      new THREE.ConeGeometry(12, 24, 8),
+      new THREE.MeshStandardMaterial({ color: 0x264229, roughness: 0.86 }),
+      forestCoords.length
+    );
+
+    forestCoords.forEach((t, idx) => {
+      dummy.position.set(t.x, 12 * t.scale, t.z);
+      dummy.rotation.set(0, idx * 0.7, 0);
+      dummy.scale.set(t.scale, t.scale, t.scale);
+      dummy.updateMatrix();
+      trunkInst.setMatrixAt(idx, dummy.matrix);
+
+      dummy.position.set(t.x, 28 * t.scale, t.z);
+      dummy.updateMatrix();
+      lowerCanopyInst.setMatrixAt(idx, dummy.matrix);
+
+      dummy.position.set(t.x, 42 * t.scale, t.z);
+      dummy.updateMatrix();
+      upperCanopyInst.setMatrixAt(idx, dummy.matrix);
+    });
+    trunkInst.instanceMatrix.needsUpdate = true;
+    lowerCanopyInst.instanceMatrix.needsUpdate = true;
+    upperCanopyInst.instanceMatrix.needsUpdate = true;
+    group.add(trunkInst, lowerCanopyInst, upperCanopyInst);
+  }
+
+  // 7. Map-Specific Environments
   if (mapId === 'coastal-highway') {
-    // Reflective Ocean Water Plane on north/right flank
-    const waterGeo = new THREE.PlaneGeometry(4200, 1800);
-    const waterMat = new THREE.MeshStandardMaterial({
-      color: 0x1e5c78,
-      metalness: 0.9,
-      roughness: 0.08,
-      envMapIntensity: 1.45
+    const waterGeo = new THREE.PlaneGeometry(4600, 1900);
+    const waterMat = new THREE.MeshPhysicalMaterial({
+      color: 0x0f2d44,
+      metalness: 0.92,
+      roughness: 0.06,
+      clearcoat: 0.9,
+      envMapIntensity: 1.5
     });
     const water = new THREE.Mesh(waterGeo, waterMat);
     water.rotation.x = -Math.PI / 2;
-    water.position.set(worldWidth / 2, 0.25, -920);
+    water.position.set(worldWidth / 2, 0.25, -960);
     group.add(water);
 
-    // Coastal Rocky Cliffs on opposite horizon
     const cliffCount = 12;
     const cliffInst = new THREE.InstancedMesh(
       new THREE.DodecahedronGeometry(1, 0),
-      new THREE.MeshStandardMaterial({ color: 0x7c7163, roughness: 0.92 }),
+      new THREE.MeshStandardMaterial({ color: 0x4b453d, roughness: 0.92 }),
       cliffCount
     );
     for (let i = 0; i < cliffCount; i++) {
@@ -527,58 +640,16 @@ export function buildTrack3D(
     }
     cliffInst.instanceMatrix.needsUpdate = true;
     group.add(cliffInst);
-
-    // Coastal Palm/Cypress Trees
-    const palmCoords = [
-      { x: 240, z: 90 },
-      { x: 640, z: 85 },
-      { x: 1080, z: 90 },
-      { x: 1460, z: 110 },
-      { x: 1560, z: 420 },
-      { x: 1565, z: 860 },
-      { x: 1180, z: 1165 },
-      { x: 680, z: 1165 },
-      { x: 220, z: 1150 },
-      { x: 80, z: 720 },
-      { x: 650, z: 620 },
-      { x: 1020, z: 620 }
-    ];
-    const trunkInst = new THREE.InstancedMesh(
-      new THREE.CylinderGeometry(2.2, 3.6, 44, 7),
-      new THREE.MeshStandardMaterial({ color: 0x6b5340, roughness: 0.9 }),
-      palmCoords.length
-    );
-    const frondInst = new THREE.InstancedMesh(
-      new THREE.ConeGeometry(22, 16, 7),
-      new THREE.MeshStandardMaterial({ color: 0x3f6234, roughness: 0.85 }),
-      palmCoords.length
-    );
-    palmCoords.forEach((p, idx) => {
-      dummy.position.set(p.x, 22, p.z);
-      dummy.rotation.set(0, idx * 0.8, 0.06);
-      dummy.scale.set(1, 1, 1);
-      dummy.updateMatrix();
-      trunkInst.setMatrixAt(idx, dummy.matrix);
-
-      dummy.position.set(p.x + 2, 46, p.z);
-      dummy.rotation.set(0, idx * 0.8, 0);
-      dummy.updateMatrix();
-      frondInst.setMatrixAt(idx, dummy.matrix);
-    });
-    trunkInst.instanceMatrix.needsUpdate = true;
-    frondInst.instanceMatrix.needsUpdate = true;
-    group.add(trunkInst, frondInst);
   } else if (mapId === 'alpine-pass') {
-    // Layered Mountain Ridges around perimeter
     const peakCount = 20;
     const peakInst = new THREE.InstancedMesh(
       new THREE.ConeGeometry(1, 1, 6),
-      new THREE.MeshStandardMaterial({ color: 0x5c6670, roughness: 0.9 }),
+      new THREE.MeshStandardMaterial({ color: 0x3b444e, roughness: 0.9 }),
       peakCount
     );
     const snowInst = new THREE.InstancedMesh(
       new THREE.ConeGeometry(0.45, 0.35, 6),
-      new THREE.MeshStandardMaterial({ color: 0xdce4ec, roughness: 0.78 }),
+      new THREE.MeshStandardMaterial({ color: 0x9fb0c2, roughness: 0.78 }),
       peakCount
     );
     for (let i = 0; i < peakCount; i++) {
@@ -602,61 +673,16 @@ export function buildTrack3D(
     peakInst.instanceMatrix.needsUpdate = true;
     snowInst.instanceMatrix.needsUpdate = true;
     group.add(peakInst, snowInst);
-
-    // Pine Forest
-    const pineCoords = [
-      { x: 180, z: 120 },
-      { x: 520, z: 95 },
-      { x: 980, z: 105 },
-      { x: 1420, z: 110 },
-      { x: 1560, z: 320 },
-      { x: 1575, z: 680 },
-      { x: 1555, z: 1040 },
-      { x: 1320, z: 1165 },
-      { x: 820, z: 1170 },
-      { x: 340, z: 1165 },
-      { x: 85, z: 960 },
-      { x: 75, z: 580 },
-      { x: 90, z: 260 },
-      { x: 640, z: 620 },
-      { x: 920, z: 640 },
-      { x: 1100, z: 540 }
-    ];
-    const pineTrunk = new THREE.InstancedMesh(
-      new THREE.CylinderGeometry(2.5, 3.5, 18, 6),
-      new THREE.MeshStandardMaterial({ color: 0x453527, roughness: 0.92 }),
-      pineCoords.length
-    );
-    const pineCone = new THREE.InstancedMesh(
-      new THREE.ConeGeometry(16, 44, 7),
-      new THREE.MeshStandardMaterial({ color: 0x263f27, roughness: 0.88 }),
-      pineCoords.length
-    );
-    pineCoords.forEach((p, idx) => {
-      const s = 0.85 + (idx % 4) * 0.14;
-      dummy.position.set(p.x, 9 * s, p.z);
-      dummy.rotation.set(0, idx * 0.6, 0);
-      dummy.scale.set(s, s, s);
-      dummy.updateMatrix();
-      pineTrunk.setMatrixAt(idx, dummy.matrix);
-
-      dummy.position.set(p.x, 34 * s, p.z);
-      dummy.updateMatrix();
-      pineCone.setMatrixAt(idx, dummy.matrix);
-    });
-    pineTrunk.instanceMatrix.needsUpdate = true;
-    pineCone.instanceMatrix.needsUpdate = true;
-    group.add(pineTrunk, pineCone);
   } else {
-    // City Circuit: Glass-and-concrete skyscrapers reflecting sky + stadium floodlights
     const buildingCount = 18;
     const glassInst = new THREE.InstancedMesh(
       new THREE.BoxGeometry(1, 1, 1),
-      new THREE.MeshStandardMaterial({
-        color: 0x4b5b6b,
-        metalness: 0.85,
-        roughness: 0.14,
-        envMapIntensity: 1.35
+      new THREE.MeshPhysicalMaterial({
+        color: 0x2c3846,
+        metalness: 0.88,
+        roughness: 0.12,
+        clearcoat: 0.8,
+        envMapIntensity: 1.4
       }),
       buildingCount
     );
@@ -677,44 +703,6 @@ export function buildTrack3D(
     }
     glassInst.instanceMatrix.needsUpdate = true;
     group.add(glassInst);
-
-    // Stadium Floodlight Towers
-    const towerCoords = [
-      { x: 400, z: 110 },
-      { x: 1150, z: 110 },
-      { x: 1555, z: 650 },
-      { x: 1150, z: 1165 },
-      { x: 400, z: 1165 },
-      { x: 80, z: 650 }
-    ];
-    const mastInst = new THREE.InstancedMesh(
-      new THREE.CylinderGeometry(2.5, 3.8, 82, 8),
-      new THREE.MeshStandardMaterial({ color: 0x525860, metalness: 0.7, roughness: 0.4 }),
-      towerCoords.length
-    );
-    const bankInst = new THREE.InstancedMesh(
-      new THREE.BoxGeometry(16, 6, 8),
-      new THREE.MeshStandardMaterial({
-        color: 0xf8fafc,
-        emissive: 0xfff4e0,
-        emissiveIntensity: 1.1
-      }),
-      towerCoords.length
-    );
-    towerCoords.forEach((p, idx) => {
-      dummy.position.set(p.x, 41, p.z);
-      dummy.rotation.set(0, 0, 0);
-      dummy.scale.set(1, 1, 1);
-      dummy.updateMatrix();
-      mastInst.setMatrixAt(idx, dummy.matrix);
-
-      dummy.position.set(p.x, 83, p.z);
-      dummy.updateMatrix();
-      bankInst.setMatrixAt(idx, dummy.matrix);
-    });
-    mastInst.instanceMatrix.needsUpdate = true;
-    bankInst.instanceMatrix.needsUpdate = true;
-    group.add(mastInst, bankInst);
   }
 
   const dispose = () => {

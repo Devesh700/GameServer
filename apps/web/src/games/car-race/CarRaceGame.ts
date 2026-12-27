@@ -59,6 +59,109 @@ interface LocalPredictionState {
   accelSignal: number;
 }
 
+interface OfflineTrafficCar {
+  id: string;
+  displayName: string;
+  color: string;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  angle: number;
+  speed: number;
+  targetSpeed: number;
+  waypointIndex: number;
+  laneOffset: number;
+  lap: number;
+  checkpointIndex: number;
+}
+
+const TRAFFIC_NAMES = [
+  'Cruiser',
+  'Veloce',
+  'NightRun',
+  'Phantom',
+  'Strada',
+  'ApexAI',
+  'Shadow'
+];
+const TRAFFIC_COLORS = [
+  '#ef4444',
+  '#10b981',
+  '#eab308',
+  '#a855f7',
+  '#ec4899',
+  '#06b6d4',
+  '#f97316'
+];
+
+const SKY_VERT = /* glsl */ `
+  varying vec3 vWorldDir;
+  void main() {
+    vWorldDir = normalize(position);
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  }
+`;
+
+const SKY_FRAG = /* glsl */ `
+  uniform float uTime;
+  uniform vec3 uTopColor;
+  uniform vec3 uHorizonColor;
+  varying vec3 vWorldDir;
+
+  float hash(vec2 p) {
+    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+  }
+
+  float noise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = hash(i);
+    float b = hash(i + vec2(1.0, 0.0));
+    float c = hash(i + vec2(0.0, 1.0));
+    float d = hash(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+  }
+
+  float fbm(vec2 p) {
+    float v = 0.0;
+    float a = 0.5;
+    for (int i = 0; i < 4; i++) {
+      v += a * noise(p);
+      p *= 2.05;
+      a *= 0.5;
+    }
+    return v;
+  }
+
+  void main() {
+    vec3 dir = normalize(vWorldDir);
+    float h = clamp(dir.y, 0.0, 1.0);
+    vec3 col = mix(uHorizonColor, uTopColor, pow(h, 0.6));
+
+    // Moon disc & silver-blue halo
+    vec3 moonDir = normalize(vec3(0.42, 0.36, -0.83));
+    float moonDot = max(0.0, dot(dir, moonDir));
+    float moonDisc = smoothstep(0.9982, 0.9991, moonDot);
+    float moonHalo = pow(moonDot, 18.0) * 0.42;
+    col += vec3(0.75, 0.85, 1.0) * moonHalo + vec3(0.95, 0.98, 1.0) * moonDisc;
+
+    // Raymarched FBM clouds above horizon
+    if (dir.y > 0.02) {
+      vec2 cloudUv = dir.xz / (dir.y + 0.18) * 1.4 + vec2(uTime * 0.012, uTime * 0.005);
+      float density = fbm(cloudUv);
+      float cloudMask = smoothstep(0.46, 0.78, density) * smoothstep(0.02, 0.22, dir.y);
+      vec3 cloudBase = vec3(0.14, 0.20, 0.32);
+      vec3 cloudLit = vec3(0.62, 0.74, 0.92);
+      vec3 cloudCol = mix(cloudBase, cloudLit, pow(moonDot, 3.0) * 0.85 + 0.15);
+      col = mix(col, cloudCol, cloudMask * 0.72);
+    }
+
+    gl_FragColor = vec4(col, 1.0);
+  }
+`;
+
 function normalizeAngle(angle: number): number {
   let a = angle;
   while (a > Math.PI) a -= Math.PI * 2;
@@ -95,28 +198,29 @@ function pointToSegmentDistSq(p: Vec2, a: Vec2, b: Vec2): number {
   return distX * distX + distY * distY;
 }
 
-function createSkyDome(atmosphere: MapAtmosphere): THREE.Mesh {
-  const canvas = document.createElement('canvas');
-  canvas.width = 16;
-  canvas.height = 128;
-  const ctx = canvas.getContext('2d');
-  if (ctx) {
-    const grad = ctx.createLinearGradient(0, 0, 0, 128);
-    grad.addColorStop(0, atmosphere.skyTop);
-    grad.addColorStop(0.55, atmosphere.skyHorizon);
-    grad.addColorStop(1, atmosphere.skyHorizon);
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, 16, 128);
-  }
-  const tex = new THREE.CanvasTexture(canvas);
-  const geo = new THREE.SphereGeometry(3400, 24, 14);
-  const mat = new THREE.MeshBasicMaterial({
-    map: tex,
+function createSkyDome(atmosphere: MapAtmosphere): {
+  mesh: THREE.Mesh;
+  uniforms: {
+    uTime: { value: number };
+    uTopColor: { value: THREE.Color };
+    uHorizonColor: { value: THREE.Color };
+  };
+} {
+  const uniforms = {
+    uTime: { value: 0 },
+    uTopColor: { value: atmosphere.skyTop },
+    uHorizonColor: { value: atmosphere.skyHorizon }
+  };
+  const geo = new THREE.SphereGeometry(3400, 28, 16);
+  const mat = new THREE.ShaderMaterial({
+    vertexShader: SKY_VERT,
+    fragmentShader: SKY_FRAG,
+    uniforms,
     side: THREE.BackSide,
     fog: false,
     depthWrite: false
   });
-  return new THREE.Mesh(geo, mat);
+  return { mesh: new THREE.Mesh(geo, mat), uniforms };
 }
 
 function generateEnvironmentMap(
@@ -126,15 +230,8 @@ function generateEnvironmentMap(
   const pmrem = new THREE.PMREMGenerator(renderer);
   const envScene = new THREE.Scene();
 
-  const envSky = createSkyDome(atmosphere);
+  const { mesh: envSky } = createSkyDome(atmosphere);
   envScene.add(envSky);
-
-  const sunDisc = new THREE.Mesh(
-    new THREE.SphereGeometry(180, 12, 12),
-    new THREE.MeshBasicMaterial({ color: atmosphere.sunColor })
-  );
-  sunDisc.position.set(1200, 1400, -900);
-  envScene.add(sunDisc);
 
   const envGround = new THREE.Mesh(
     new THREE.PlaneGeometry(5000, 5000),
@@ -148,37 +245,36 @@ function generateEnvironmentMap(
   pmrem.dispose();
   envSky.geometry.dispose();
   (envSky.material as THREE.Material).dispose();
-  sunDisc.geometry.dispose();
-  (sunDisc.material as THREE.Material).dispose();
   envGround.geometry.dispose();
   (envGround.material as THREE.Material).dispose();
   return envRT;
 }
 
-function createSpeedLines(camera: THREE.PerspectiveCamera): {
+function createMotionBlurStreaks(camera: THREE.PerspectiveCamera): {
   lines: THREE.LineSegments;
   material: THREE.LineBasicMaterial;
 } {
-  const count = 24;
+  const count = 40;
   const positions = new Float32Array(count * 6);
   for (let i = 0; i < count; i++) {
     const a = (i / count) * Math.PI * 2;
-    const innerR = 5.0 + (i % 3) * 0.6;
-    const outerR = innerR + 2.2 + (i % 2) * 1.0;
+    const innerR = 4.4 + (i % 4) * 0.55;
+    const outerR = innerR + 2.8 + (i % 3) * 1.1;
     const idx = i * 6;
     positions[idx] = Math.cos(a) * innerR;
-    positions[idx + 1] = Math.sin(a) * innerR * 0.65;
-    positions[idx + 2] = -12;
+    positions[idx + 1] = Math.sin(a) * innerR * 0.62;
+    positions[idx + 2] = -11;
     positions[idx + 3] = Math.cos(a) * outerR;
-    positions[idx + 4] = Math.sin(a) * outerR * 0.65;
-    positions[idx + 5] = -14;
+    positions[idx + 4] = Math.sin(a) * outerR * 0.62;
+    positions[idx + 5] = -14.5;
   }
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
   const material = new THREE.LineBasicMaterial({
-    color: 0xffffff,
+    color: 0xdbeafe,
     transparent: true,
     opacity: 0,
+    blending: THREE.AdditiveBlending,
     depthTest: false
   });
   const lines = new THREE.LineSegments(geo, material);
@@ -194,7 +290,9 @@ export class CarRaceGame {
   private readonly physicsCfg = VEHICLE_PHYSICS['car-race'];
 
   private readonly container: HTMLElement;
-  private readonly room: Room;
+  private readonly room: Room | null;
+  private readonly isOfflineFreeRoam: boolean;
+  private readonly localSessionId: string;
   private readonly touchInputRef?: { current: TouchInputState };
   private readonly callbacks?: CarRaceCallbacks;
 
@@ -204,6 +302,7 @@ export class CarRaceGame {
   private readonly envRT: THREE.WebGLRenderTarget;
   private readonly sunLight: THREE.DirectionalLight;
   private readonly skyDome: THREE.Mesh;
+  private readonly skyUniforms: { uTime: { value: number } };
   private readonly trackAssets: Track3DAssets;
   private readonly particles: ParticleSystem3D;
   private readonly boostPads: BoostPadVisual[];
@@ -214,6 +313,7 @@ export class CarRaceGame {
   private readonly pressedKeys = new Set<string>();
   private readonly serverVehicles = new Map<string, ServerVehicleSnapshot>();
   private readonly visuals = new Map<string, VehicleVisualState>();
+  private readonly offlineTraffic: OfflineTrafficCar[] = [];
   private readonly unsubHandlers: Array<() => void> = [];
 
   private localPred: LocalPredictionState = {
@@ -236,6 +336,8 @@ export class CarRaceGame {
   private phase: RoomPhase = 'waiting';
   private countdown = 0;
   private totalLaps = LAPS_TO_WIN;
+  private offlineLap = 1;
+  private offlineCheckpointIndex = 0;
 
   private inputSeq = 0;
   private lastSentInputAt = 0;
@@ -259,10 +361,12 @@ export class CarRaceGame {
   constructor(options: CarRaceMountOptions) {
     this.container = options.container;
     this.room = options.room;
+    this.isOfflineFreeRoam = options.room === null;
+    this.localSessionId = options.room?.sessionId ?? 'local-freeroam';
     this.touchInputRef = options.touchInputRef;
     this.callbacks = options.callbacks;
 
-    const stateObj = (this.room.state ?? {}) as Record<string, unknown>;
+    const stateObj = (this.room?.state ?? {}) as Record<string, unknown>;
     this.mapId =
       options.mapId ??
       (stateObj.mapId as MapId | undefined) ??
@@ -288,24 +392,26 @@ export class CarRaceGame {
     this.renderer.setSize(width, height);
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.05;
+    this.renderer.toneMappingExposure = 1.1;
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.container.appendChild(this.renderer.domElement);
 
-    // Build 3D Track & Atmosphere
+    // Build 3D Track & Moonlit Twilight Atmosphere
     this.trackAssets = buildTrack3D(this.track, this.mapId);
     const atm = this.trackAssets.atmosphere;
 
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(atm.fogColor);
-    this.scene.fog = new THREE.Fog(atm.fogColor, 700, 2600);
+    this.scene.fog = new THREE.Fog(atm.fogColor, 680, 2500);
 
     // Environment Reflections (PMREMGenerator)
     this.envRT = generateEnvironmentMap(this.renderer, atm);
     this.scene.environment = this.envRT.texture;
 
-    this.skyDome = createSkyDome(atm);
+    const sky = createSkyDome(atm);
+    this.skyDome = sky.mesh;
+    this.skyUniforms = sky.uniforms;
     this.skyDome.position.set(
       this.track.worldWidth / 2,
       0,
@@ -313,19 +419,19 @@ export class CarRaceGame {
     );
     this.scene.add(this.skyDome);
 
-    // Chase Camera + Speed Lines
+    // Chase Camera + Radial Motion Blur Streaks
     this.camera = new THREE.PerspectiveCamera(60, width / height, 1, 4800);
     const spawn = this.track.spawnPoints[0];
     this.camera.position.set(spawn.x - 105, 50, spawn.y);
     this.camera.lookAt(spawn.x + 60, 8, spawn.y);
     this.scene.add(this.camera);
 
-    const sl = createSpeedLines(this.camera);
+    const sl = createMotionBlurStreaks(this.camera);
     this.speedLines = sl.lines;
     this.speedLinesMat = sl.material;
 
-    // Natural Daylight + Shadow-Casting Sun
-    const hemi = new THREE.HemisphereLight(atm.hemiSky, atm.hemiGround, 0.9);
+    // Moonlit Twilight Lighting + Shadow-Casting Directional Light
+    const hemi = new THREE.HemisphereLight(atm.hemiSky, atm.hemiGround, 0.85);
     this.scene.add(hemi);
 
     this.sunLight = new THREE.DirectionalLight(atm.sunColor, atm.sunIntensity);
@@ -356,14 +462,120 @@ export class CarRaceGame {
     this.resizeObserver = new ResizeObserver(() => this.handleResize());
     this.resizeObserver.observe(this.container);
 
-    // Colyseus room sync
-    this.bindRoomEvents();
-    if (this.room.state) {
-      this.syncFromRoomState(this.room.state as Record<string, unknown>);
+    // Initialize either Offline Free Roam OR Colyseus room sync
+    if (this.isOfflineFreeRoam) {
+      this.initOfflineFreeRoam();
+    } else if (this.room) {
+      this.bindRoomEvents();
+      if (this.room.state) {
+        this.syncFromRoomState(this.room.state as Record<string, unknown>);
+      }
     }
 
     this.lastFrameTime = performance.now();
     this.rafId = requestAnimationFrame(this.loop);
+  }
+
+  private initOfflineFreeRoam(): void {
+    this.phase = 'racing';
+    this.countdown = 0;
+
+    const spawn = this.track.spawnPoints[0];
+    const localSnap: ServerVehicleSnapshot = {
+      sessionId: this.localSessionId,
+      displayName: 'You',
+      x: spawn.x,
+      y: spawn.y,
+      angle: spawn.angle,
+      speed: 0,
+      lap: 1,
+      checkpointIndex: 0,
+      boostFuel: 100,
+      isBot: false,
+      isReady: true,
+      finished: false,
+      finishTimeMs: 0,
+      vehicleColor: '#3b82f6',
+      lastProcessedSeq: 0
+    };
+    this.serverVehicles.set(this.localSessionId, localSnap);
+    this.spawnVisual(localSnap, true);
+    this.initLocalPrediction(localSnap);
+
+    // Spawn 7 AI traffic cars distributed along track waypoints
+    const wps = this.track.waypoints;
+    const trafficCount = 7;
+    for (let i = 0; i < trafficCount; i++) {
+      const wpIdx = Math.floor(((i + 1) / (trafficCount + 1)) * wps.length) % wps.length;
+      const wp = wps[wpIdx];
+      const nextWp = wps[(wpIdx + 1) % wps.length];
+      const angle = Math.atan2(nextWp.y - wp.y, nextWp.x - wp.x);
+      const laneOffset = ((i % 3) - 1) * 32;
+      const perpX = -Math.sin(angle) * laneOffset;
+      const perpY = Math.cos(angle) * laneOffset;
+      const targetSpeed = 165 + (i % 4) * 28;
+      const id = `traffic-${i + 1}`;
+
+      const car: OfflineTrafficCar = {
+        id,
+        displayName: TRAFFIC_NAMES[i % TRAFFIC_NAMES.length],
+        color: TRAFFIC_COLORS[i % TRAFFIC_COLORS.length],
+        x: wp.x + perpX,
+        y: wp.y + perpY,
+        vx: Math.cos(angle) * targetSpeed,
+        vy: Math.sin(angle) * targetSpeed,
+        angle,
+        speed: targetSpeed,
+        targetSpeed,
+        waypointIndex: (wpIdx + 1) % wps.length,
+        laneOffset,
+        lap: 1,
+        checkpointIndex: 0
+      };
+      this.offlineTraffic.push(car);
+
+      const snap: ServerVehicleSnapshot = {
+        sessionId: id,
+        displayName: car.displayName,
+        x: car.x,
+        y: car.y,
+        angle: car.angle,
+        speed: car.speed,
+        lap: 1,
+        checkpointIndex: 0,
+        boostFuel: 100,
+        isBot: true,
+        isReady: true,
+        finished: false,
+        finishTimeMs: 0,
+        vehicleColor: car.color,
+        lastProcessedSeq: 0
+      };
+      this.serverVehicles.set(id, snap);
+      this.spawnVisual(snap, false);
+    }
+
+    this.callbacks?.onRaceStart?.();
+    this.emitHud(true);
+  }
+
+  private spawnVisual(snap: ServerVehicleSnapshot, isLocal: boolean): void {
+    const mesh = createCarMesh3D(snap.displayName, snap.vehicleColor, isLocal);
+    mesh.root.position.set(snap.x, 0, snap.y);
+    mesh.root.rotation.y = -snap.angle;
+    this.scene.add(mesh.root);
+
+    this.visuals.set(snap.sessionId, {
+      mesh,
+      isLocal,
+      renderX: snap.x,
+      renderZ: snap.y,
+      renderAngle: snap.angle,
+      renderSpeed: snap.speed,
+      renderSlip: 0,
+      renderPitch: 0,
+      renderRoll: 0
+    });
   }
 
   private readonly handleKeyDown = (e: KeyboardEvent): void => {
@@ -384,6 +596,8 @@ export class CarRaceGame {
   }
 
   private bindRoomEvents(): void {
+    if (!this.room) return;
+
     const unsubState = this.room.onStateChange((state: unknown) => {
       if (this.isDestroyed || typeof state !== 'object' || state === null) {
         return;
@@ -489,30 +703,10 @@ export class CarRaceGame {
       this.serverVehicles.set(id, snap);
 
       if (!this.visuals.has(id)) {
-        const isLocal = id === this.room.sessionId;
-        const mesh = createCarMesh3D(
-          snap.displayName,
-          snap.vehicleColor,
-          isLocal
-        );
-        mesh.root.position.set(snap.x, 0, snap.y);
-        mesh.root.rotation.y = -snap.angle;
-        this.scene.add(mesh.root);
-
-        this.visuals.set(id, {
-          mesh,
-          isLocal,
-          renderX: snap.x,
-          renderZ: snap.y,
-          renderAngle: snap.angle,
-          renderSpeed: snap.speed,
-          renderSlip: 0,
-          renderPitch: 0,
-          renderRoll: 0
-        });
+        this.spawnVisual(snap, id === this.localSessionId);
       }
 
-      if (id === this.room.sessionId) {
+      if (id === this.localSessionId) {
         const phaseReset =
           (prevPhase === 'finished' || prevPhase === 'racing') &&
           (nextPhase === 'waiting' || nextPhase === 'countdown');
@@ -586,6 +780,7 @@ export class CarRaceGame {
     time: number,
     input: Omit<PlayerInput, 'seq'>
   ): void {
+    if (!this.room) return;
     const key = `${input.throttle ? 1 : 0}${input.brake ? 1 : 0}${input.steer}${input.boost ? 1 : 0}${input.drift ? 1 : 0}`;
     const changed = key !== this.lastSentInputKey;
     const intervalElapsed = time - this.lastSentInputAt >= 33;
@@ -623,17 +818,75 @@ export class CarRaceGame {
     return false;
   }
 
+  private stepOfflineTraffic(dt: number): void {
+    const wps = this.track.waypoints;
+    if (wps.length === 0) return;
+
+    for (const car of this.offlineTraffic) {
+      const wp = wps[car.waypointIndex % wps.length];
+      const tx = wp.x + car.laneOffset;
+      const ty = wp.y + car.laneOffset;
+      const dx = tx - car.x;
+      const dy = ty - car.y;
+      if (dx * dx + dy * dy < 110 * 110) {
+        car.waypointIndex = (car.waypointIndex + 1) % wps.length;
+      }
+
+      const targetAngle = Math.atan2(dy, dx);
+      const diff = normalizeAngle(targetAngle - car.angle);
+      const steer = Math.max(-1, Math.min(1, diff * 1.8));
+      car.angle = normalizeAngle(car.angle + steer * 1.9 * dt);
+      car.speed = lerp(car.speed, car.targetSpeed, 1 - Math.exp(-2.5 * dt));
+
+      car.vx = Math.cos(car.angle) * car.speed;
+      car.vy = Math.sin(car.angle) * car.speed;
+      car.x += car.vx * dt;
+      car.y += car.vy * dt;
+
+      const snap = this.serverVehicles.get(car.id);
+      if (snap) {
+        snap.x = car.x;
+        snap.y = car.y;
+        snap.angle = car.angle;
+        snap.speed = car.speed;
+      }
+    }
+
+    // Traffic-to-traffic elastic collision
+    const minDist = 38;
+    for (let i = 0; i < this.offlineTraffic.length; i++) {
+      for (let j = i + 1; j < this.offlineTraffic.length; j++) {
+        const a = this.offlineTraffic[i];
+        const b = this.offlineTraffic[j];
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const dist = Math.hypot(dx, dy);
+        if (dist > 0.001 && dist < minDist) {
+          const nx = dx / dist;
+          const ny = dy / dist;
+          const overlap = (minDist - dist) * 0.5;
+          a.x -= nx * overlap;
+          a.y -= ny * overlap;
+          b.x += nx * overlap;
+          b.y += ny * overlap;
+          a.speed *= 0.85;
+          b.speed *= 0.85;
+        }
+      }
+    }
+  }
+
   private stepLocalPrediction(
     input: Omit<PlayerInput, 'seq'>,
     dt: number
   ): void {
-    const serverLocal = this.serverVehicles.get(this.room.sessionId);
+    const serverLocal = this.serverVehicles.get(this.localSessionId);
     if (!this.localPred.initialized) {
       if (!serverLocal) return;
       this.initLocalPrediction(serverLocal);
     }
 
-    if (serverLocal?.finished) {
+    if (!this.isOfflineFreeRoam && serverLocal?.finished) {
       this.snapLocalToServer();
       return;
     }
@@ -857,40 +1110,86 @@ export class CarRaceGame {
       hitBarrier = true;
     }
 
-    if (hitBarrier && Math.abs(this.localPred.speed) > 90) {
+    if (hitBarrier && Math.abs(this.localPred.speed) > 80) {
       this.localPred.speed *= 0.65;
       this.localPred.vx *= 0.65;
       this.localPred.vy *= 0.65;
-      this.triggerImpact(this.localPred.x, this.localPred.y, 5.5);
+      this.triggerImpact(this.localPred.x, this.localPred.y, 6.0);
     }
 
-    // 9. Vehicle-to-vehicle collision sparks & local push
+    // 9. Real Car-to-Car Elastic Collision Physics
     const minCarDist = 38;
+    const restitution = 0.65;
     for (const [id, other] of this.serverVehicles.entries()) {
-      if (id === this.room.sessionId) continue;
+      if (id === this.localSessionId) continue;
       const dx = this.localPred.x - other.x;
       const dy = this.localPred.y - other.y;
       const dist = Math.hypot(dx, dy);
-      if (dist > 0 && dist < minCarDist) {
+      if (dist > 0.001 && dist < minCarDist) {
         const nx = dx / dist;
         const ny = dy / dist;
-        const overlap = minCarDist - dist;
-        this.localPred.x += nx * overlap * 0.5;
-        this.localPred.y += ny * overlap * 0.5;
-        this.localPred.speed *= 0.88;
-        this.localPred.vx *= 0.88;
-        this.localPred.vy *= 0.88;
-        this.triggerImpact(
-          (this.localPred.x + other.x) * 0.5,
-          (this.localPred.y + other.y) * 0.5,
-          4.0
-        );
+        const overlap = (minCarDist - dist) * 0.55;
+        this.localPred.x += nx * overlap;
+        this.localPred.y += ny * overlap;
+
+        const ovx = Math.cos(other.angle) * other.speed;
+        const ovy = Math.sin(other.angle) * other.speed;
+        const relVn =
+          (this.localPred.vx - ovx) * nx + (this.localPred.vy - ovy) * ny;
+
+        if (relVn < 0) {
+          const impulse = -(1 + restitution) * relVn * 0.55;
+          this.localPred.vx += impulse * nx;
+          this.localPred.vy += impulse * ny;
+          this.localPred.speed =
+            (this.localPred.vx * fx + this.localPred.vy * fy) * 0.88;
+          this.localPred.vx *= 0.88;
+          this.localPred.vy *= 0.88;
+
+          if (this.isOfflineFreeRoam) {
+            const traffic = this.offlineTraffic.find((t) => t.id === id);
+            if (traffic) {
+              traffic.x -= nx * overlap;
+              traffic.y -= ny * overlap;
+              traffic.vx -= impulse * nx * 0.7;
+              traffic.vy -= impulse * ny * 0.7;
+              traffic.speed *= 0.78;
+            }
+          }
+        }
+
+        const hitX = (this.localPred.x + other.x) * 0.5;
+        const hitZ = (this.localPred.y + other.y) * 0.5;
+        this.triggerImpact(hitX, hitZ, 5.5);
+        this.particles.emitSmoke(hitX, 3, hitZ, true);
       }
     }
 
-    // 10. Drift FX: Skid marks, tire smoke, and sparks
+    // Offline checkpoint/lap counter
+    if (this.isOfflineFreeRoam && this.track.checkpoints.length > 0) {
+      const cp = this.track.checkpoints[this.offlineCheckpointIndex];
+      if (cp) {
+        const margin = 30;
+        if (
+          Math.abs(this.localPred.x - cp.x) <= cp.width / 2 + margin &&
+          Math.abs(this.localPred.y - cp.y) <= cp.height / 2 + margin
+        ) {
+          this.offlineCheckpointIndex += 1;
+          if (this.offlineCheckpointIndex >= this.track.checkpoints.length) {
+            this.offlineCheckpointIndex = 0;
+            this.offlineLap += 1;
+          }
+        }
+      }
+    }
+
+    // 10. Twin Skid Marks, GPU Tire Smoke & Drift Sparks
+    const isHardBraking = input.brake && Math.abs(this.localPred.speed) > 130;
     this.skidAccumulator += dt;
-    if (this.localPred.isDrifting && this.skidAccumulator >= 0.025) {
+    if (
+      (this.localPred.isDrifting || isHardBraking) &&
+      this.skidAccumulator >= 0.022
+    ) {
       this.skidAccumulator = 0;
       const rearX = this.localPred.x - fx * 12;
       const rearZ = this.localPred.y - fy * 12;
@@ -907,28 +1206,35 @@ export class CarRaceGame {
         rearZ - perpZ,
         this.localPred.angle
       );
-      this.particles.emitDriftSparks(
-        rearX,
-        2.5,
-        rearZ,
-        this.localPred.driftCharge >= phys.miniTurboThreshold
-      );
+      if (this.localPred.isDrifting) {
+        this.particles.emitDriftSparks(
+          rearX,
+          2.5,
+          rearZ,
+          this.localPred.driftCharge >= phys.miniTurboThreshold
+        );
+      }
     }
 
     this.smokeAccumulator += dt;
     if (
-      this.smokeAccumulator >= 0.045 &&
-      Math.abs(this.localPred.speed) > 120 &&
-      (this.localPred.isDrifting || Math.abs(input.steer) > 0 || !onTrack)
+      this.smokeAccumulator >= 0.04 &&
+      Math.abs(this.localPred.speed) > 110 &&
+      (this.localPred.isDrifting || isHardBraking || !onTrack)
     ) {
       this.smokeAccumulator = 0;
       const backX = this.localPred.x - fx * 16;
       const backZ = this.localPred.y - fy * 16;
-      this.particles.emitSmoke(backX, 2, backZ, this.localPred.isDrifting);
+      this.particles.emitSmoke(
+        backX,
+        2.5,
+        backZ,
+        this.localPred.isDrifting || isHardBraking
+      );
     }
 
-    // 11. Gentle reconciliation with authoritative server state
-    if (serverLocal) {
+    // 11. Gentle reconciliation with authoritative server state (online only)
+    if (!this.isOfflineFreeRoam && serverLocal) {
       const err = Math.hypot(
         serverLocal.x - this.localPred.x,
         serverLocal.y - this.localPred.y
@@ -960,12 +1266,12 @@ export class CarRaceGame {
   }
 
   private triggerImpact(x: number, z: number, shakeAmount: number): void {
-    this.cameraShake = Math.min(8, Math.max(this.cameraShake, shakeAmount));
-    this.particles.emitSparks(x, 6, z, 8);
+    this.cameraShake = Math.min(8.5, Math.max(this.cameraShake, shakeAmount));
+    this.particles.emitSparks(x, 6, z, 12);
   }
 
   private snapLocalToServer(): void {
-    const serverLocal = this.serverVehicles.get(this.room.sessionId);
+    const serverLocal = this.serverVehicles.get(this.localSessionId);
     if (!serverLocal) return;
     this.initLocalPrediction(serverLocal);
   }
@@ -1053,8 +1359,8 @@ export class CarRaceGame {
       visual.mesh.frontLeftPivot.rotation.y = steerVisual;
       visual.mesh.frontRightPivot.rotation.y = steerVisual;
 
-      // Brake taillight glow
-      visual.mesh.taillightMat.emissiveIntensity = braking ? 2.2 : 0.7;
+      // Emissive LED taillight intensity on brake
+      visual.mesh.taillightMat.emissiveIntensity = braking ? 3.2 : 1.3;
 
       // Exhaust flames
       visual.mesh.flameMat.color.setHex(miniTurbo ? 0x38bdf8 : 0xf97316);
@@ -1070,10 +1376,9 @@ export class CarRaceGame {
   }
 
   private updateCameraAndShadows(dt: number): void {
-    const localVisual = this.visuals.get(this.room.sessionId);
+    const localVisual = this.visuals.get(this.localSessionId);
     if (!localVisual) return;
 
-    // Follow player car with directional sun shadow frustum
     this.sunLight.position.set(
       localVisual.renderX + 240,
       380,
@@ -1099,25 +1404,25 @@ export class CarRaceGame {
       Math.abs(localVisual.renderSpeed) / this.physicsCfg.maxSpeed
     );
 
-    const targetFov = 60 + speedRatio * 10 + (isBoosting ? 6 : 0);
+    const targetFov = 60 + speedRatio * 10 + (isBoosting ? 7 : 0);
     if (Math.abs(this.camera.fov - targetFov) > 0.1) {
       this.camera.fov = lerp(this.camera.fov, targetFov, 1 - Math.exp(-7 * dt));
       this.camera.updateProjectionMatrix();
     }
 
-    // Subtle radial speed lines at top speed / boost
-    const highSpeedFrac = Math.max(0, speedRatio - 0.72) / 0.5;
+    // Radial motion-blur streaks scaling with speed & nitro
+    const highSpeedFrac = Math.max(0, speedRatio - 0.58) / 0.6;
     const targetLinesOpacity = isBoosting
-      ? 0.38
-      : Math.min(0.24, highSpeedFrac * 0.24);
+      ? 0.52
+      : Math.min(0.32, highSpeedFrac * 0.32);
     this.speedLinesMat.opacity = lerp(
       this.speedLinesMat.opacity,
       targetLinesOpacity,
-      1 - Math.exp(-8 * dt)
+      1 - Math.exp(-9 * dt)
     );
     if (this.speedLinesMat.opacity > 0.02) {
-      this.speedLines.rotation.z += dt * 0.55;
-      const pulse = 0.94 + Math.sin(this.elapsedTime * 24) * 0.06;
+      this.speedLines.rotation.z += dt * 0.7;
+      const pulse = 0.9 + Math.sin(this.elapsedTime * 28) * 0.1;
       this.speedLines.scale.set(pulse, pulse, 1);
     }
 
@@ -1161,6 +1466,7 @@ export class CarRaceGame {
   }
 
   private computeLocalPosition(): number {
+    if (this.isOfflineFreeRoam) return 1;
     const list = Array.from(this.serverVehicles.values());
     if (list.length === 0) return 1;
 
@@ -1180,7 +1486,7 @@ export class CarRaceGame {
       return distA - distB;
     });
 
-    const idx = list.findIndex((v) => v.sessionId === this.room.sessionId);
+    const idx = list.findIndex((v) => v.sessionId === this.localSessionId);
     return idx >= 0 ? idx + 1 : 1;
   }
 
@@ -1190,7 +1496,7 @@ export class CarRaceGame {
       return;
     }
 
-    const local = this.serverVehicles.get(this.room.sessionId);
+    const local = this.serverVehicles.get(this.localSessionId);
     const speedPx = this.localPred.initialized
       ? Math.abs(this.localPred.speed)
       : Math.abs(local?.speed ?? 0);
@@ -1205,7 +1511,7 @@ export class CarRaceGame {
       : Math.round(local?.driftCharge ?? 0);
 
     const hud: CarRaceHudState = {
-      lap: local?.lap ?? 1,
+      lap: this.isOfflineFreeRoam ? this.offlineLap : (local?.lap ?? 1),
       totalLaps: this.totalLaps,
       position: this.computeLocalPosition(),
       totalRacers: Math.max(1, this.serverVehicles.size),
@@ -1236,10 +1542,15 @@ export class CarRaceGame {
     this.lastFrameTime = now;
     const dt = Math.min(Math.max(deltaMs, 0), 50) / 1000;
     this.elapsedTime += dt;
+    this.skyUniforms.uTime.value = this.elapsedTime;
 
     const input = this.sampleInput();
     if (this.phase === 'racing') {
-      this.maybeSendInput(now, input);
+      if (this.isOfflineFreeRoam) {
+        this.stepOfflineTraffic(dt);
+      } else {
+        this.maybeSendInput(now, input);
+      }
       this.stepLocalPrediction(input, dt);
     } else {
       this.snapLocalToServer();
