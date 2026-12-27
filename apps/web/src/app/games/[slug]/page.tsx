@@ -20,10 +20,14 @@ import {
 import {
   GAME_CATALOG,
   LAPS_TO_WIN,
+  MAP_CATALOG,
+  MODE_CATALOG,
   VEHICLE_PHYSICS,
   getGear,
   speedToKmh,
+  type GameMode,
   type GameSlug,
+  type MapId,
   type MatchResultPayload,
   type RaceFinishedEvent,
   type RoomPhase
@@ -80,6 +84,16 @@ function GameRoomContent() {
   const mode = searchParams.get('mode') ?? 'quick';
   const roomCode = searchParams.get('code')?.toUpperCase() ?? undefined;
 
+  const rawMap = searchParams.get('map') as MapId | null;
+  const mapInfo =
+    MAP_CATALOG.find((m) => m.id === rawMap) ?? MAP_CATALOG[0];
+  const mapId = mapInfo.id;
+
+  const rawRaceMode = searchParams.get('raceMode') as GameMode | null;
+  const modeInfo =
+    MODE_CATALOG.find((m) => m.id === rawRaceMode) ?? MODE_CATALOG[0];
+  const raceMode = modeInfo.id;
+
   const [statusMessage, setStatusMessage] = useState<string>(
     'Connecting to game server...'
   );
@@ -96,7 +110,7 @@ function GameRoomContent() {
 
   const [hud, setHud] = useState<HudSnapshot>({
     lap: 1,
-    totalLaps: LAPS_TO_WIN,
+    totalLaps: modeInfo.laps ?? LAPS_TO_WIN,
     position: 1,
     totalRacers: 1,
     speed: 0,
@@ -140,7 +154,9 @@ function GameRoomContent() {
             displayName,
             userId: user?.id ?? null,
             roomCode: mode === 'private' ? roomCode : undefined,
-            vehicleColor
+            vehicleColor,
+            mapId,
+            mode: raceMode
           },
           {
             onStatus: (msg) => setStatusMessage(msg),
@@ -166,6 +182,14 @@ function GameRoomContent() {
             if (nextPhase === 'waiting' || nextPhase === 'countdown') {
               setRaceResults(null);
             }
+          }
+          const stateTotalLaps = state.totalLaps as number | undefined;
+          if (typeof stateTotalLaps === 'number' && stateTotalLaps > 0) {
+            setHud((prev) =>
+              prev.totalLaps === stateTotalLaps
+                ? prev
+                : { ...prev, totalLaps: stateTotalLaps }
+            );
           }
 
           const vehicles = state.vehicles as
@@ -209,7 +233,7 @@ function GameRoomContent() {
       }
       roomRef.current = null;
     };
-  }, [game, slug, mode, roomCode, retryToken]);
+  }, [game, slug, mode, roomCode, mapId, raceMode, retryToken]);
 
   const handleCanvasMount = useCallback(
     (container: HTMLDivElement) => {
@@ -243,6 +267,8 @@ function GameRoomContent() {
           cleanupGame = mountCarRace({
             container,
             room,
+            mapId,
+            mode: raceMode,
             touchInputRef,
             callbacks
           });
@@ -252,6 +278,8 @@ function GameRoomContent() {
           cleanupGame = mountMotorRaceGame({
             container,
             room,
+            mapId,
+            mode: raceMode,
             touchInputRef,
             callbacks
           });
@@ -263,7 +291,7 @@ function GameRoomContent() {
         cleanupGame?.();
       };
     },
-    [slug]
+    [slug, mapId, raceMode]
   );
 
   function handleToggleReady() {
@@ -323,6 +351,9 @@ function GameRoomContent() {
               style={{ backgroundColor: game.accentColor }}
             />
             <span className="text-sm font-bold">{game.name}</span>
+            <span className="hidden rounded-md border border-slate-800 bg-slate-900 px-2 py-0.5 text-[11px] font-medium text-cyan-300 sm:inline-block">
+              {mapInfo.name} • {modeInfo.name}
+            </span>
           </div>
           {mode === 'private' && roomCode && (
             <button

@@ -98,7 +98,11 @@ export async function connectToGameRoom(
         await wakeGameServer(onStatus, signal);
       }
 
-      const room = await client.joinOrCreate(options.gameSlug, options);
+      const room = await client.joinOrCreate(options.gameSlug, {
+        ...options,
+        mapId: options.mapId ?? 'coastal-highway',
+        mode: options.mode ?? 'circuit'
+      });
       return room;
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
