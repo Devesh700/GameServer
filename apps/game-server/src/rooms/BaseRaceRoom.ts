@@ -55,21 +55,25 @@ function normalizeAngle(angle: number): number {
   return a;
 }
 
-function pointToSegmentDistSq(p: Vec2, a: Vec2, b: Vec2): number {
+function closestPointOnSegment(p: Vec2, a: Vec2, b: Vec2): { x: number; y: number; distSq: number } {
   const dx = b.x - a.x;
   const dy = b.y - a.y;
   const lenSq = dx * dx + dy * dy;
   if (lenSq === 0) {
     const px = p.x - a.x;
     const py = p.y - a.y;
-    return px * px + py * py;
+    return { x: a.x, y: a.y, distSq: px * px + py * py };
   }
   const t = Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq));
   const projX = a.x + t * dx;
   const projY = a.y + t * dy;
   const distX = p.x - projX;
   const distY = p.y - projY;
-  return distX * distX + distY * distY;
+  return { x: projX, y: projY, distSq: distX * distX + distY * distY };
+}
+
+function pointToSegmentDistSq(p: Vec2, a: Vec2, b: Vec2): number {
+  return closestPointOnSegment(p, a, b).distSq;
 }
 
 export abstract class BaseRaceRoom extends Room<RaceState> {
@@ -435,14 +439,150 @@ export abstract class BaseRaceRoom extends Room<RaceState> {
 
       this.stepVehiclePhysics(vehicle, input, dt);
       this.onAfterVehicleStep(vehicle, dt);
+      this.applyOuterBarrier(vehicle);
+    });
 
-      vehicle.x = Math.max(24, Math.min(this.track.worldWidth - 24, vehicle.x));
-      vehicle.y = Math.max(24, Math.min(this.track.worldHeight - 24, vehicle.y));
+    this.resolveVehicleCollisions();
 
-      this.checkCheckpoints(vehicle);
+    this.state.vehicles.forEach((vehicle) => {
+      if (!vehicle.finished) {
+        this.applyOuterBarrier(vehicle);
+        this.checkCheckpoints(vehicle);
+      }
     });
 
     this.checkRaceCompletion();
+  }
+
+  private applyOuterBarrier(vehicle: VehicleSchema): void {
+    const waypoints = this.track.waypoints;
+    const maxCorridorDist = this.track.roadWidth / 2 + 75;
+    let bounced = false;
+
+    if (waypoints.length >= 2) {
+      const pos = { x: vehicle.x, y: vehicle.y };
+      let bestDistSq = Infinity;
+      let bestProjX = vehicle.x;
+      let bestProjY = vehicle.y;
+
+      for (let i = 0; i < waypoints.length; i++) {
+        const a = waypoints[i];
+        const b = waypoints[(i + 1) % waypoints.length];
+        const hit = closestPointOnSegment(pos, a, b);
+        if (hit.distSq < bestDistSq) {
+          bestDistSq = hit.distSq;
+          bestProjX = hit.x;
+          bestProjY = hit.y;
+        }
+      }
+
+      if (bestDistSq > maxCorridorDist * maxCorridorDist) {
+        const dist = Math.sqrt(bestDistSq);
+        const nx = (vehicle.x - bestProjX) / dist;
+        const ny = (vehicle.y - bestProjY) / dist;
+        vehicle.x = bestProjX + nx * maxCorridorDist;
+        vehicle.y = bestProjY + ny * maxCorridorDist;
+        bounced = true;
+      }
+    }
+
+    const minX = 24;
+    const maxX = this.track.worldWidth - 24;
+    const minY = 24;
+    const maxY = this.track.worldHeight - 24;
+
+    if (vehicle.x < minX) {
+      vehicle.x = minX;
+      bounced = true;
+    } else if (vehicle.x > maxX) {
+      vehicle.x = maxX;
+      bounced = true;
+    }
+
+    if (vehicle.y < minY) {
+      vehicle.y = minY;
+      bounced = true;
+    } else if (vehicle.y > maxY) {
+      vehicle.y = maxY;
+      bounced = true;
+    }
+
+    if (bounced) {
+      vehicle.speed *= 0.65;
+    }
+  }
+
+  private resolveVehicleCollisions(): void {
+    const active: VehicleSchema[] = [];
+    this.state.vehicles.forEach((v) => {
+      if (!v.finished) {
+        active.push(v);
+      }
+    });
+
+    const radius = this.gameSlug === 'motor-race' ? 16 : 20;
+    const minDist = radius * 2;
+    const minDistSq = minDist * minDist;
+    const restitution = 0.65;
+    const phys = this.physics;
+
+    for (let i = 0; i < active.length; i++) {
+      for (let j = i + 1; j < active.length; j++) {
+        const a = active[i];
+        const b = active[j];
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const distSq = dx * dx + dy * dy;
+
+        if (distSq >= minDistSq) {
+          continue;
+        }
+
+        let dist = Math.sqrt(distSq);
+        let nx = 1;
+        let ny = 0;
+        if (dist > 0.001) {
+          nx = dx / dist;
+          ny = dy / dist;
+        } else {
+          dist = 0;
+        }
+
+        // Push apart symmetrically
+        const overlap = (minDist - dist) * 0.5 + 0.5;
+        a.x -= nx * overlap;
+        a.y -= ny * overlap;
+        b.x += nx * overlap;
+        b.y += ny * overlap;
+
+        // Elastic impulse + speed dampening
+        let vax = Math.cos(a.angle) * a.speed;
+        let vay = Math.sin(a.angle) * a.speed;
+        let vbx = Math.cos(b.angle) * b.speed;
+        let vby = Math.sin(b.angle) * b.speed;
+
+        const relVn = (vbx - vax) * nx + (vby - vay) * ny;
+        if (relVn < 0) {
+          const impulse = -(1 + restitution) * relVn * 0.5;
+          vax -= impulse * nx;
+          vay -= impulse * ny;
+          vbx += impulse * nx;
+          vby += impulse * ny;
+
+          const aForward = vax * Math.cos(a.angle) + vay * Math.sin(a.angle);
+          const bForward = vbx * Math.cos(b.angle) + vby * Math.sin(b.angle);
+
+          a.speed = Math.max(
+            -phys.reverseMaxSpeed,
+            Math.min(phys.maxSpeed * phys.boostMultiplier, aForward * 0.88)
+          );
+          b.speed = Math.max(
+            -phys.reverseMaxSpeed,
+            Math.min(phys.maxSpeed * phys.boostMultiplier, bForward * 0.88)
+          );
+        }
+      }
+    }
   }
 
   protected isOnTrack(x: number, y: number): boolean {
