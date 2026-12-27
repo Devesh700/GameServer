@@ -1,6 +1,6 @@
 export type GameSlug = 'car-race' | 'motor-race';
 
-export type GameMode = 'circuit' | 'sprint' | 'time-trial';
+export type GameMode = 'circuit' | 'sprint' | 'time-trial' | 'free-roam';
 
 export type MapId = 'coastal-highway' | 'alpine-pass' | 'city-circuit';
 
@@ -63,6 +63,12 @@ export const MODE_CATALOG: ModeCatalogItem[] = [
     name: 'Time Trial',
     laps: 3,
     description: 'Solo 3-lap hotlap session with no AI opponents.'
+  },
+  {
+    id: 'free-roam',
+    name: 'Free Roam (Offline)',
+    laps: 0,
+    description: 'Roam freely offline with AI traffic — no server connection required.'
   }
 ];
 
