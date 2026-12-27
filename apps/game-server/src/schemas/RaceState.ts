@@ -1,5 +1,5 @@
 import { MapSchema, Schema, type } from '@colyseus/schema';
-import type { GameSlug, RoomPhase } from '@gamehub/shared';
+import type { GameMode, GameSlug, MapId, RoomPhase } from '@gamehub/shared';
 
 export class VehicleSchema extends Schema {
   @type('string') sessionId: string = '';
@@ -23,6 +23,9 @@ export class VehicleSchema extends Schema {
 
 export class RaceState extends Schema {
   @type('string') gameSlug: GameSlug = 'car-race';
+  @type('string') mapId: MapId = 'coastal-highway';
+  @type('string') mode: GameMode = 'circuit';
+  @type('number') totalLaps: number = 3;
   @type('string') phase: RoomPhase = 'waiting';
   @type('number') countdown: number = 0;
   @type('string') roomCode: string = '';

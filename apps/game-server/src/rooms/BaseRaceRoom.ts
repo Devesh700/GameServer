@@ -4,13 +4,17 @@ import {
   COUNTDOWN_SECONDS,
   GAME_CATALOG,
   LAPS_TO_WIN,
+  MAPS,
   MAX_INPUT_RATE_PER_SEC,
+  MODE_CATALOG,
   RECONNECT_GRACE_SECONDS,
   SERVER_TICK_MS,
-  TRACKS,
   VEHICLE_PHYSICS,
+  getTrackConfig,
+  type GameMode,
   type GameSlug,
   type JoinRoomOptions,
+  type MapId,
   type MatchResultPayload,
   type PlayerInput,
   type TrackConfig,
@@ -97,7 +101,7 @@ export abstract class BaseRaceRoom extends Room<RaceState> {
   private botCounter = 0;
 
   protected get track(): TrackConfig {
-    return TRACKS[this.gameSlug];
+    return getTrackConfig(this.state?.mapId ?? 'coastal-highway', this.gameSlug);
   }
 
   protected get physics(): VehiclePhysicsConfig {
@@ -110,8 +114,26 @@ export abstract class BaseRaceRoom extends Room<RaceState> {
       this.maxClients = catalogItem.maxPlayers;
     }
 
+    const mapId: MapId =
+      typeof options?.mapId === 'string' && options.mapId in MAPS
+        ? (options.mapId as MapId)
+        : this.gameSlug === 'motor-race'
+          ? 'alpine-pass'
+          : 'coastal-highway';
+
+    const modeMeta = MODE_CATALOG.find((m) => m.id === options?.mode);
+    const mode: GameMode = modeMeta ? modeMeta.id : 'circuit';
+    const totalLaps = modeMeta ? modeMeta.laps : LAPS_TO_WIN;
+
+    if (mode === 'time-trial') {
+      this.maxClients = 1;
+    }
+
     const state = new RaceState();
     state.gameSlug = this.gameSlug;
+    state.mapId = mapId;
+    state.mode = mode;
+    state.totalLaps = totalLaps;
     state.phase = 'waiting';
     state.countdown = 0;
     state.roomCode =
@@ -122,7 +144,9 @@ export abstract class BaseRaceRoom extends Room<RaceState> {
 
     void this.setMetadata({
       gameSlug: this.gameSlug,
-      roomCode: state.roomCode
+      roomCode: state.roomCode,
+      mapId: state.mapId,
+      mode: state.mode
     });
 
     this.onMessage('input', (client, payload: unknown) => {
@@ -182,6 +206,14 @@ export abstract class BaseRaceRoom extends Room<RaceState> {
       lapStartMs: 0,
       bestLapMs: null
     });
+
+    if (this.state.mode === 'time-trial') {
+      vehicle.isReady = true;
+      if (this.state.phase === 'waiting') {
+        this.startCountdown();
+      }
+      return;
+    }
 
     if (this.state.phase === 'waiting' && !this.botFillTimer) {
       this.botFillTimer = setTimeout(() => {
@@ -294,7 +326,7 @@ export abstract class BaseRaceRoom extends Room<RaceState> {
       humanVehicles.length > 0 && humanVehicles.every((v) => v.isReady);
 
     if (allHumansReady) {
-      if (this.state.vehicles.size < 2) {
+      if (this.state.mode !== 'time-trial' && this.state.vehicles.size < 2) {
         this.fillWithBots(4);
       }
       this.startCountdown();
@@ -867,7 +899,7 @@ export abstract class BaseRaceRoom extends Room<RaceState> {
       lapTimeMs
     });
 
-    if (vehicle.lap >= LAPS_TO_WIN) {
+    if (vehicle.lap >= this.state.totalLaps) {
       vehicle.finished = true;
       vehicle.finishTimeMs = Math.round(this.state.elapsedMs);
     } else {

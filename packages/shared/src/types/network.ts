@@ -1,4 +1,4 @@
-import type { GameSlug, MatchResultPayload, RoomPhase } from './game.js';
+import type { GameMode, GameSlug, MapId, MatchResultPayload, RoomPhase } from './game.js';
 
 export interface PlayerInput {
   seq: number;
@@ -24,6 +24,8 @@ export interface JoinRoomOptions {
   userId?: string | null;
   roomCode?: string;
   vehicleColor?: string;
+  mapId?: MapId;
+  mode?: GameMode;
 }
 
 export interface VehicleStateSnapshot {

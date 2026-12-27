@@ -1,6 +1,70 @@
 export type GameSlug = 'car-race' | 'motor-race';
 
+export type GameMode = 'circuit' | 'sprint' | 'time-trial';
+
+export type MapId = 'coastal-highway' | 'alpine-pass' | 'city-circuit';
+
 export type RoomPhase = 'waiting' | 'countdown' | 'racing' | 'finished';
+
+export interface MapCatalogItem {
+  id: MapId;
+  name: string;
+  subtitle: string;
+  environment: 'coastal' | 'alpine' | 'city';
+  difficulty: 'Easy' | 'Medium' | 'Hard';
+}
+
+export interface ModeCatalogItem {
+  id: GameMode;
+  name: string;
+  laps: number;
+  description: string;
+}
+
+export const MAP_CATALOG: MapCatalogItem[] = [
+  {
+    id: 'coastal-highway',
+    name: 'Coastal Highway',
+    subtitle: 'Oceanfront S-Curves & Hairpin',
+    environment: 'coastal',
+    difficulty: 'Easy'
+  },
+  {
+    id: 'alpine-pass',
+    name: 'Alpine Pass',
+    subtitle: 'Mountain Switchbacks & Hairpins',
+    environment: 'alpine',
+    difficulty: 'Hard'
+  },
+  {
+    id: 'city-circuit',
+    name: 'Metro Grand Prix',
+    subtitle: 'Street 90s & Fast Chicane',
+    environment: 'city',
+    difficulty: 'Medium'
+  }
+];
+
+export const MODE_CATALOG: ModeCatalogItem[] = [
+  {
+    id: 'circuit',
+    name: 'Circuit Race',
+    laps: 3,
+    description: '3-lap multiplayer race with AI bot fill and podium finish.'
+  },
+  {
+    id: 'sprint',
+    name: 'Sprint',
+    laps: 1,
+    description: 'High-stakes 1-lap dash to the finish line.'
+  },
+  {
+    id: 'time-trial',
+    name: 'Time Trial',
+    laps: 3,
+    description: 'Solo 3-lap hotlap session with no AI opponents.'
+  }
+];
 
 export interface GameCatalogItem {
   slug: GameSlug;

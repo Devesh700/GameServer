@@ -40,8 +40,8 @@ const gameServer = new Server({
   })
 });
 
-gameServer.define('car-race', CarRaceRoom).filterBy(['roomCode']);
-gameServer.define('motor-race', MotorRaceRoom).filterBy(['roomCode']);
+gameServer.define('car-race', CarRaceRoom).filterBy(['roomCode', 'mapId', 'mode']);
+gameServer.define('motor-race', MotorRaceRoom).filterBy(['roomCode', 'mapId', 'mode']);
 
 httpServer.listen(PORT, () => {
   console.log(`[game-server] Listening on port ${PORT}`);
