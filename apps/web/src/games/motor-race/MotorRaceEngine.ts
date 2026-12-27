@@ -162,24 +162,26 @@ export class MotorRaceEngine {
     const height = Math.max(240, this.container.clientHeight || 600);
 
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0x090d18);
-    this.scene.fog = new THREE.FogExp2(0x090d18, 0.00082);
+    this.scene.background = new THREE.Color(0xc2b29f);
+    this.scene.fog = new THREE.FogExp2(0xc2b29f, 0.00048);
 
-    this.camera = new THREE.PerspectiveCamera(64, width / height, 1, 2600);
+    this.camera = new THREE.PerspectiveCamera(60, width / height, 1, 2800);
 
     this.renderer = new THREE.WebGLRenderer({
       antialias: true,
       powerPreference: 'high-performance'
     });
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.05;
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     this.renderer.setSize(width, height);
     this.container.appendChild(this.renderer.domElement);
 
-    const hemi = new THREE.HemisphereLight(0x93c5fd, 0x1e293b, 1.15);
+    const hemi = new THREE.HemisphereLight(0xcce0f5, 0x4c483d, 1.05);
     this.scene.add(hemi);
 
-    const dirLight = new THREE.DirectionalLight(0xfdba74, 1.45);
-    dirLight.position.set(800, 520, 350);
+    const dirLight = new THREE.DirectionalLight(0xffdcb4, 1.85);
+    dirLight.position.set(950, 420, 320);
     this.scene.add(dirLight);
 
     this.track3d = buildMotorTrack3D();
@@ -508,8 +510,7 @@ export class MotorRaceEngine {
       racer.visual.frontWheel.rotation.z -= wheelSpin;
       racer.visual.rearWheel.rotation.z -= wheelSpin;
 
-      racer.visual.tailLightMat.emissiveIntensity = isBraking ? 2.6 : 0.85;
-      racer.visual.tailHaloMat.opacity = isBraking ? 0.85 : 0.35;
+      racer.visual.tailLightMat.emissiveIntensity = isBraking ? 2.2 : 0.55;
 
       if (racer.isDrifting && canSpawnDriftFx) {
         const rearX = racer.x - Math.cos(racer.angle) * 8;
@@ -521,7 +522,6 @@ export class MotorRaceEngine {
 
       racer.visual.flameLeft.visible = racer.isBoosting;
       racer.visual.flameRight.visible = racer.isBoosting;
-      racer.visual.exhaustHalo.visible = racer.isBoosting;
       if (racer.isBoosting) {
         const flicker = 0.85 + Math.random() * 0.55;
         racer.visual.flameLeft.scale.set(flicker, 1, 1);
@@ -653,10 +653,11 @@ export class MotorRaceEngine {
 
     forwardSpeed = clamp(forwardSpeed, -PHYSICS.reverseMaxSpeed, effectiveMaxSpeed);
 
-    // Speed-sensitive turn rate with high-speed stability
+    // Speed-sensitive turn rate with ~25% high-speed understeer unless drifting
     const speedRatio = Math.min(1, Math.abs(forwardSpeed) / 110);
-    const highSpeedStability =
-      1 - 0.25 * Math.min(1, Math.abs(forwardSpeed) / PHYSICS.maxSpeed);
+    const highSpeedStability = racer.isDrifting
+      ? 1
+      : 1 - 0.25 * Math.min(1, Math.abs(forwardSpeed) / PHYSICS.maxSpeed);
     const turnDir = forwardSpeed >= -5 ? 1 : -1;
     const turnMult = racer.isDrifting ? PHYSICS.driftTurnMultiplier : 1;
     racer.angle = normalizeAngle(
@@ -801,19 +802,23 @@ export class MotorRaceEngine {
     const fz = Math.sin(local.angle);
     const speedRatio = clamp(Math.abs(local.speed) / PHYSICS.maxSpeed, 0, 1.35);
 
-    // Dynamic FOV widening (64 -> 85 deg) & pull-back at high speed / nitro
+    // Smooth FOV & exponential chase camera damping
     const targetFov = local.isBoosting
-      ? 85
-      : 64 + Math.min(1, speedRatio) * 14;
+      ? 78
+      : 60 + Math.min(1, speedRatio) * 12;
     if (Math.abs(this.camera.fov - targetFov) > 0.05) {
-      this.camera.fov = lerp(this.camera.fov, targetFov, Math.min(1, dt * 8));
+      this.camera.fov = lerp(
+        this.camera.fov,
+        targetFov,
+        1 - Math.exp(-6 * dt)
+      );
       this.camera.updateProjectionMatrix();
     }
 
-    const pullBack = 32 + speedRatio * 5 + (local.isBoosting ? 3 : 0);
+    const pullBack = 32 + speedRatio * 4 + (local.isBoosting ? 2.5 : 0);
     const desiredPos = new THREE.Vector3(
       local.x - fx * pullBack,
-      15.5 + speedRatio * 1.5,
+      14.5 + speedRatio * 1.2,
       local.y - fz * pullBack
     );
     const desiredLook = new THREE.Vector3(
@@ -822,8 +827,8 @@ export class MotorRaceEngine {
       local.y + fz * 30
     );
 
-    this.camPos.lerp(desiredPos, Math.min(1, dt * 10));
-    this.camLook.lerp(desiredLook, Math.min(1, dt * 14));
+    this.camPos.lerp(desiredPos, 1 - Math.exp(-9 * dt));
+    this.camLook.lerp(desiredLook, 1 - Math.exp(-13 * dt));
 
     if (this.cameraShake > 0.05) {
       const sx = (Math.random() - 0.5) * this.cameraShake;
