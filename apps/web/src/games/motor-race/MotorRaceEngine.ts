@@ -1,0 +1,698 @@
+import * as THREE from 'three';
+import type { Room } from 'colyseus.js';
+import {
+  LAPS_TO_WIN,
+  TRACKS,
+  VEHICLE_PHYSICS,
+  type PlayerInput,
+  type RaceFinishedEvent,
+  type RoomPhase,
+  type Vec2,
+  type VehicleStateSnapshot
+} from '@gamehub/shared';
+import type { TouchInputState } from '@/components/TouchControls';
+import { createBike3D, type Bike3DVisual } from './bike3d';
+import { ParticleSystem3D } from './particles3d';
+import { buildMotorTrack3D, type Track3DHandle } from './track3d';
+import {
+  HIGHWAY_OBSTACLES,
+  type MotorRaceCallbacks,
+  type MountMotorRaceOptions
+} from './types';
+
+interface RacerRuntime {
+  sessionId: string;
+  visual: Bike3DVisual;
+  isLocal: boolean;
+  isBot: boolean;
+  x: number;
+  y: number;
+  angle: number;
+  speed: number;
+  lean: number;
+  boostFuel: number;
+  isBoosting: boolean;
+  targetX: number;
+  targetY: number;
+  targetAngle: number;
+  targetSpeed: number;
+  lap: number;
+  checkpointIndex: number;
+  finished: boolean;
+  finishTimeMs: number;
+}
+
+const TRACK = TRACKS['motor-race'];
+const PHYSICS = VEHICLE_PHYSICS['motor-race'];
+const HUD_EMIT_INTERVAL_MS = 100;
+const INPUT_SEND_INTERVAL_MS = 40;
+const MIN_INPUT_INTERVAL_MS = 20;
+
+function normalizeAngle(angle: number): number {
+  let a = angle;
+  while (a > Math.PI) a -= Math.PI * 2;
+  while (a < -Math.PI) a += Math.PI * 2;
+  return a;
+}
+
+function lerpAngle(from: number, to: number, t: number): number {
+  return normalizeAngle(from + normalizeAngle(to - from) * t);
+}
+
+function lerp(a: number, b: number, t: number): number {
+  return a + (b - a) * t;
+}
+
+function clamp(v: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, v));
+}
+
+function pointToSegmentDistSq(p: Vec2, a: Vec2, b: Vec2): number {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq === 0) {
+    const px = p.x - a.x;
+    const py = p.y - a.y;
+    return px * px + py * py;
+  }
+  const t = Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq));
+  const projX = a.x + t * dx;
+  const projY = a.y + t * dy;
+  const distX = p.x - projX;
+  const distY = p.y - projY;
+  return distX * distX + distY * distY;
+}
+
+function isPointOnTrack(x: number, y: number): boolean {
+  const waypoints = TRACK.waypoints;
+  if (waypoints.length < 2) return true;
+  const halfRoadSq = (TRACK.roadWidth / 2) * (TRACK.roadWidth / 2);
+  const pos = { x, y };
+  for (let i = 0; i < waypoints.length; i++) {
+    const a = waypoints[i];
+    const b = waypoints[(i + 1) % waypoints.length];
+    if (pointToSegmentDistSq(pos, a, b) <= halfRoadSq) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export class MotorRaceEngine {
+  private readonly container: HTMLDivElement;
+  private readonly room: Room;
+  private readonly touchInputRef?: { current: TouchInputState };
+  private readonly callbacks?: MotorRaceCallbacks;
+
+  private readonly scene: THREE.Scene;
+  private readonly camera: THREE.PerspectiveCamera;
+  private readonly renderer: THREE.WebGLRenderer;
+  private readonly track3d: Track3DHandle;
+  private readonly particles: ParticleSystem3D;
+  private readonly resizeObserver: ResizeObserver;
+
+  private racers = new Map<string, RacerRuntime>();
+  private pressedKeys = new Set<string>();
+  private unsubscribeCallbacks: Array<() => void> = [];
+
+  private phase: RoomPhase = 'waiting';
+  private countdown = 0;
+  private elapsedMs = 0;
+
+  private rafId = 0;
+  private lastFrameMs = 0;
+  private inputSeq = 0;
+  private lastInputSentAt = 0;
+  private lastSentSignature = '';
+  private lastHudEmitAt = 0;
+  private lastObstacleHitAt = 0;
+  private lastBumpAt = 0;
+  private boostPadFlashUntil = 0;
+  private nitroSpawnAccum = 0;
+  private cameraShake = 0;
+  private camPos = new THREE.Vector3(600, 30, 260);
+  private camLook = new THREE.Vector3(660, 6, 260);
+
+  constructor(options: MountMotorRaceOptions) {
+    this.container = options.container;
+    this.room = options.room;
+    this.touchInputRef = options.touchInputRef;
+    this.callbacks = options.callbacks;
+
+    const width = Math.max(320, this.container.clientWidth || 960);
+    const height = Math.max(240, this.container.clientHeight || 600);
+
+    this.scene = new THREE.Scene();
+    this.scene.background = new THREE.Color(0x090d18);
+    this.scene.fog = new THREE.FogExp2(0x090d18, 0.00085);
+
+    this.camera = new THREE.PerspectiveCamera(62, width / height, 1, 2600);
+
+    this.renderer = new THREE.WebGLRenderer({
+      antialias: true,
+      powerPreference: 'high-performance'
+    });
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.setSize(width, height);
+    this.container.appendChild(this.renderer.domElement);
+
+    // Lighting (sunset/night asphalt ambiance)
+    const hemi = new THREE.HemisphereLight(0x93c5fd, 0x1e293b, 1.15);
+    this.scene.add(hemi);
+
+    const dirLight = new THREE.DirectionalLight(0xfdba74, 1.35);
+    dirLight.position.set(800, 520, 350);
+    this.scene.add(dirLight);
+
+    this.track3d = buildMotorTrack3D();
+    this.scene.add(this.track3d.group);
+
+    this.particles = new ParticleSystem3D(150);
+    this.scene.add(this.particles.group);
+
+    this.resizeObserver = new ResizeObserver(() => this.handleResize());
+    this.resizeObserver.observe(this.container);
+
+    window.addEventListener('keydown', this.handleKeyDown);
+    window.addEventListener('keyup', this.handleKeyUp);
+
+    this.bindRoomEvents();
+    this.syncFromRoomState(
+      (this.room.state as unknown as Record<string, unknown>) ?? {}
+    );
+
+    this.lastFrameMs = performance.now();
+    this.rafId = requestAnimationFrame(this.loop);
+  }
+
+  private handleResize(): void {
+    const width = Math.max(320, this.container.clientWidth || 960);
+    const height = Math.max(240, this.container.clientHeight || 600);
+    this.camera.aspect = width / height;
+    this.camera.updateProjectionMatrix();
+    this.renderer.setSize(width, height);
+  }
+
+  private handleKeyDown = (e: KeyboardEvent): void => {
+    this.pressedKeys.add(e.code);
+  };
+
+  private handleKeyUp = (e: KeyboardEvent): void => {
+    this.pressedKeys.delete(e.code);
+  };
+
+  private bindRoomEvents(): void {
+    const onStateChange = (state: Record<string, unknown>) => {
+      this.syncFromRoomState(state);
+    };
+    const onCountdown = (payload: { countdown?: number }) => {
+      const value = Number(payload?.countdown ?? 0);
+      this.countdown = value;
+      this.callbacks?.onCountdown?.(value);
+    };
+    const onRaceStart = () => {
+      this.phase = 'racing';
+      this.callbacks?.onRaceStart?.();
+    };
+    const onLapCompleted = (payload: {
+      sessionId: string;
+      lap: number;
+      lapTimeMs: number;
+    }) => {
+      this.callbacks?.onLapCompleted?.(payload);
+    };
+    const onRaceFinished = (event: RaceFinishedEvent) => {
+      this.phase = 'finished';
+      this.callbacks?.onRaceFinished?.(event);
+    };
+
+    this.room.onStateChange(onStateChange);
+    const offCountdown = this.room.onMessage('countdown', onCountdown);
+    const offStart = this.room.onMessage('race_start', onRaceStart);
+    const offLap = this.room.onMessage('lap_completed', onLapCompleted);
+    const offFinish = this.room.onMessage('race_finished', onRaceFinished);
+
+    this.unsubscribeCallbacks.push(offCountdown, offStart, offLap, offFinish);
+  }
+
+  private syncFromRoomState(state: Record<string, unknown>): void {
+    if (typeof state.phase === 'string') {
+      this.phase = state.phase as RoomPhase;
+    }
+    if (typeof state.countdown === 'number') {
+      this.countdown = state.countdown;
+    }
+    if (typeof state.elapsedMs === 'number') {
+      this.elapsedMs = state.elapsedMs;
+    }
+
+    const vehicles = state.vehicles as
+      | Map<string, VehicleStateSnapshot>
+      | undefined;
+    if (!vehicles || typeof vehicles.forEach !== 'function') return;
+
+    const seenIds = new Set<string>();
+    vehicles.forEach((snap, id) => {
+      seenIds.add(id);
+      let racer = this.racers.get(id);
+      if (!racer) {
+        const isLocal = id === this.room.sessionId;
+        const visual = createBike3D(
+          snap.displayName || 'Racer',
+          snap.vehicleColor || '#f97316',
+          isLocal
+        );
+        visual.root.position.set(snap.x, 0, snap.y);
+        visual.root.rotation.y = -snap.angle;
+        this.scene.add(visual.root);
+
+        racer = {
+          sessionId: id,
+          visual,
+          isLocal,
+          isBot: Boolean(snap.isBot),
+          x: snap.x,
+          y: snap.y,
+          angle: snap.angle,
+          speed: snap.speed,
+          lean: 0,
+          boostFuel: snap.boostFuel ?? 100,
+          isBoosting: false,
+          targetX: snap.x,
+          targetY: snap.y,
+          targetAngle: snap.angle,
+          targetSpeed: snap.speed,
+          lap: snap.lap ?? 1,
+          checkpointIndex: snap.checkpointIndex ?? 0,
+          finished: Boolean(snap.finished),
+          finishTimeMs: snap.finishTimeMs ?? 0
+        };
+        this.racers.set(id, racer);
+      }
+
+      racer.targetX = Number(snap.x ?? racer.targetX);
+      racer.targetY = Number(snap.y ?? racer.targetY);
+      racer.targetAngle = Number(snap.angle ?? racer.targetAngle);
+      racer.targetSpeed = Number(snap.speed ?? racer.targetSpeed);
+      racer.lap = Number(snap.lap ?? racer.lap);
+      racer.checkpointIndex = Number(snap.checkpointIndex ?? racer.checkpointIndex);
+      racer.boostFuel = Number(snap.boostFuel ?? racer.boostFuel);
+      racer.finished = Boolean(snap.finished);
+      racer.finishTimeMs = Number(snap.finishTimeMs ?? 0);
+
+      if (racer.isLocal) {
+        if (this.phase !== 'racing' || racer.finished) {
+          racer.x = racer.targetX;
+          racer.y = racer.targetY;
+          racer.angle = racer.targetAngle;
+          racer.speed = racer.targetSpeed;
+        } else {
+          const err = Math.hypot(racer.targetX - racer.x, racer.targetY - racer.y);
+          if (err > 85) {
+            racer.x = racer.targetX;
+            racer.y = racer.targetY;
+            racer.angle = racer.targetAngle;
+            racer.speed = racer.targetSpeed;
+          } else {
+            racer.x = lerp(racer.x, racer.targetX, 0.18);
+            racer.y = lerp(racer.y, racer.targetY, 0.18);
+            racer.angle = lerpAngle(racer.angle, racer.targetAngle, 0.2);
+            racer.speed = lerp(racer.speed, racer.targetSpeed, 0.25);
+          }
+        }
+      }
+    });
+
+    for (const [id, racer] of this.racers.entries()) {
+      if (!seenIds.has(id)) {
+        this.scene.remove(racer.visual.root);
+        racer.visual.dispose();
+        this.racers.delete(id);
+      }
+    }
+  }
+
+  private readCurrentInput(): Omit<PlayerInput, 'seq'> {
+    const touch = this.touchInputRef?.current;
+    const keyThrottle =
+      this.pressedKeys.has('ArrowUp') || this.pressedKeys.has('KeyW');
+    const keyBrake =
+      this.pressedKeys.has('ArrowDown') || this.pressedKeys.has('KeyS');
+    const keyLeft =
+      this.pressedKeys.has('ArrowLeft') || this.pressedKeys.has('KeyA');
+    const keyRight =
+      this.pressedKeys.has('ArrowRight') || this.pressedKeys.has('KeyD');
+    const keyBoost = this.pressedKeys.has('Space');
+
+    let steer: -1 | 0 | 1 = 0;
+    if (keyLeft && !keyRight) steer = -1;
+    else if (keyRight && !keyLeft) steer = 1;
+    else if (touch && touch.steer !== 0) steer = touch.steer;
+
+    return {
+      throttle: keyThrottle || Boolean(touch?.throttle),
+      brake: keyBrake || Boolean(touch?.brake),
+      steer,
+      boost: keyBoost || Boolean(touch?.boost)
+    };
+  }
+
+  private sendInputIfNeeded(
+    time: number,
+    input: Omit<PlayerInput, 'seq'>
+  ): void {
+    const signature = `${input.throttle ? 1 : 0}${input.brake ? 1 : 0}${input.steer}${input.boost ? 1 : 0}`;
+    const changed = signature !== this.lastSentSignature;
+    const elapsed = time - this.lastInputSentAt;
+
+    if (elapsed < MIN_INPUT_INTERVAL_MS) return;
+    if (!changed && elapsed < INPUT_SEND_INTERVAL_MS) return;
+
+    this.lastInputSentAt = time;
+    this.lastSentSignature = signature;
+    this.inputSeq += 1;
+
+    this.room.send('input', {
+      seq: this.inputSeq,
+      ...input
+    } satisfies PlayerInput);
+  }
+
+  private loop = (now: number): void => {
+    const deltaMs = Math.min(now - this.lastFrameMs, 50);
+    this.lastFrameMs = now;
+    const dt = Math.max(0.001, deltaMs / 1000);
+
+    const input = this.readCurrentInput();
+    if (this.phase === 'racing') {
+      this.sendInputIfNeeded(now, input);
+    }
+
+    this.track3d.update(now / 1000);
+    this.updateRacers(dt, now, input);
+    this.particles.update(dt);
+    this.updateChaseCamera(dt);
+    this.emitHudIfNeeded(now);
+
+    this.renderer.render(this.scene, this.camera);
+    this.rafId = requestAnimationFrame(this.loop);
+  };
+
+  private updateRacers(
+    dt: number,
+    now: number,
+    localInput: Omit<PlayerInput, 'seq'>
+  ): void {
+    this.nitroSpawnAccum += dt;
+    const canSpawnTrail = this.nitroSpawnAccum >= 0.025;
+    if (canSpawnTrail) this.nitroSpawnAccum = 0;
+
+    for (const racer of this.racers.values()) {
+      let targetLean = 0;
+      let isBraking = false;
+
+      if (racer.isLocal && this.phase === 'racing' && !racer.finished) {
+        this.stepLocalPrediction(racer, localInput, dt, now);
+        targetLean = Math.abs(racer.speed) > 40 ? localInput.steer : 0;
+        isBraking = localInput.brake;
+        racer.isBoosting =
+          (localInput.boost && localInput.throttle && racer.boostFuel > 0) ||
+          now < this.boostPadFlashUntil;
+      } else {
+        const prevAngle = racer.angle;
+        racer.x = lerp(racer.x, racer.targetX, Math.min(1, dt * 14));
+        racer.y = lerp(racer.y, racer.targetY, Math.min(1, dt * 14));
+        racer.angle = lerpAngle(racer.angle, racer.targetAngle, Math.min(1, dt * 14));
+        racer.speed = lerp(racer.speed, racer.targetSpeed, Math.min(1, dt * 12));
+
+        const angularDelta = normalizeAngle(racer.targetAngle - prevAngle);
+        targetLean = clamp(angularDelta * 10, -1, 1);
+        racer.isBoosting = racer.speed > PHYSICS.maxSpeed * 1.05;
+      }
+
+      // Dynamic motorcycle lean into turns
+      racer.lean = lerp(racer.lean, targetLean, Math.min(1, dt * 11));
+      racer.visual.root.position.set(racer.x, 0, racer.y);
+      racer.visual.root.rotation.y = -racer.angle;
+      racer.visual.leanGroup.rotation.x = racer.lean * 0.48;
+
+      // Spin wheels proportional to speed
+      const wheelSpin = (racer.speed * dt) / 3.2;
+      racer.visual.frontWheel.rotation.z -= wheelSpin;
+      racer.visual.rearWheel.rotation.z -= wheelSpin;
+
+      // Brake tail light intensity
+      racer.visual.tailLightMat.emissiveIntensity = isBraking ? 2.4 : 0.8;
+
+      // Nitro exhaust flames + particle trail
+      racer.visual.flameLeft.visible = racer.isBoosting;
+      racer.visual.flameRight.visible = racer.isBoosting;
+      if (racer.isBoosting) {
+        const flicker = 0.85 + Math.random() * 0.55;
+        racer.visual.flameLeft.scale.set(flicker, 1, 1);
+        racer.visual.flameRight.scale.set(flicker, 1, 1);
+        if (canSpawnTrail) {
+          const ex = racer.x - Math.cos(racer.angle) * 14;
+          const ez = racer.y - Math.sin(racer.angle) * 14;
+          this.particles.spawnNitroTrail(ex, 4.2, ez, racer.angle);
+        }
+      }
+    }
+  }
+
+  private stepLocalPrediction(
+    racer: RacerRuntime,
+    input: Omit<PlayerInput, 'seq'>,
+    dt: number,
+    now: number
+  ): void {
+    const onTrack = isPointOnTrack(racer.x, racer.y);
+    const surfaceMult = onTrack ? 1 : PHYSICS.offTrackMultiplier;
+
+    const isBoosting = input.boost && input.throttle && racer.boostFuel > 0;
+    if (isBoosting) {
+      racer.boostFuel = Math.max(0, racer.boostFuel - PHYSICS.boostDrainPerSec * dt);
+    } else {
+      racer.boostFuel = Math.min(100, racer.boostFuel + PHYSICS.boostRegenPerSec * dt);
+    }
+
+    const boostMult = isBoosting ? PHYSICS.boostMultiplier : 1;
+    const effectiveMaxSpeed = PHYSICS.maxSpeed * surfaceMult * boostMult;
+
+    if (input.throttle) {
+      racer.speed += PHYSICS.acceleration * boostMult * dt;
+    } else if (input.brake) {
+      if (racer.speed > 0) {
+        racer.speed -= PHYSICS.brakeDeceleration * dt;
+      } else {
+        racer.speed -= PHYSICS.acceleration * 0.6 * dt;
+      }
+    } else {
+      if (racer.speed > 0) {
+        racer.speed = Math.max(0, racer.speed - PHYSICS.friction * dt);
+      } else if (racer.speed < 0) {
+        racer.speed = Math.min(0, racer.speed + PHYSICS.friction * dt);
+      }
+    }
+
+    if (!onTrack && racer.speed > effectiveMaxSpeed) {
+      racer.speed = Math.max(
+        effectiveMaxSpeed,
+        racer.speed - PHYSICS.friction * 2.2 * dt
+      );
+    }
+
+    racer.speed = clamp(racer.speed, -PHYSICS.reverseMaxSpeed, effectiveMaxSpeed);
+
+    const speedRatio = Math.min(1, Math.abs(racer.speed) / 90);
+    const turnDir = racer.speed >= 0 ? 1 : -1;
+    racer.angle = normalizeAngle(
+      racer.angle + input.steer * PHYSICS.turnRateRad * speedRatio * turnDir * dt
+    );
+
+    const nextX = racer.x + Math.cos(racer.angle) * racer.speed * dt;
+    const nextY = racer.y + Math.sin(racer.angle) * racer.speed * dt;
+
+    // World boundary / outer barrier hit
+    if (
+      nextX < 24 ||
+      nextX > TRACK.worldWidth - 24 ||
+      nextY < 24 ||
+      nextY > TRACK.worldHeight - 24
+    ) {
+      if (now - this.lastBumpAt > 350) {
+        this.lastBumpAt = now;
+        this.cameraShake = Math.max(this.cameraShake, 2.2);
+        this.particles.spawnSparkBurst(racer.x, 5, racer.y, 14);
+      }
+    }
+
+    racer.x = clamp(nextX, 24, TRACK.worldWidth - 24);
+    racer.y = clamp(nextY, 24, TRACK.worldHeight - 24);
+
+    // Nitro pads
+    const vehicleRadius = 14;
+    for (const pad of TRACK.boostPads) {
+      const dx = racer.x - pad.x;
+      const dy = racer.y - pad.y;
+      const hitR = pad.radius + vehicleRadius;
+      if (dx * dx + dy * dy <= hitR * hitR) {
+        racer.boostFuel = Math.min(100, racer.boostFuel + 45);
+        racer.speed = Math.max(racer.speed, PHYSICS.maxSpeed * PHYSICS.boostMultiplier);
+        this.boostPadFlashUntil = now + 650;
+        break;
+      }
+    }
+
+    // Highway obstacle cones -> slowdown + spark burst + camera shake
+    if (now - this.lastObstacleHitAt >= 1200) {
+      for (const obs of HIGHWAY_OBSTACLES) {
+        const dx = racer.x - obs.x;
+        const dy = racer.y - obs.y;
+        const hitR = obs.radius + vehicleRadius;
+        if (dx * dx + dy * dy <= hitR * hitR) {
+          this.lastObstacleHitAt = now;
+          racer.speed *= 0.55;
+          this.cameraShake = Math.max(this.cameraShake, 3.8);
+          this.particles.spawnSparkBurst(obs.x, 7, obs.y, 20);
+          break;
+        }
+      }
+    }
+
+    // Bike-to-bike impact sparks & camera shake
+    if (now - this.lastBumpAt >= 450) {
+      for (const other of this.racers.values()) {
+        if (other.sessionId === racer.sessionId) continue;
+        const dx = racer.x - other.x;
+        const dy = racer.y - other.y;
+        if (dx * dx + dy * dy <= 28 * 28) {
+          this.lastBumpAt = now;
+          this.cameraShake = Math.max(this.cameraShake, 2.8);
+          this.particles.spawnSparkBurst(
+            (racer.x + other.x) / 2,
+            6,
+            (racer.y + other.y) / 2,
+            16
+          );
+          break;
+        }
+      }
+    }
+  }
+
+  private updateChaseCamera(dt: number): void {
+    const local = this.racers.get(this.room.sessionId);
+    if (!local) return;
+
+    const fx = Math.cos(local.angle);
+    const fz = Math.sin(local.angle);
+
+    // Dynamic FOV punch when boosting
+    const targetFov = local.isBoosting ? 74 : 62;
+    if (Math.abs(this.camera.fov - targetFov) > 0.05) {
+      this.camera.fov = lerp(this.camera.fov, targetFov, Math.min(1, dt * 8));
+      this.camera.updateProjectionMatrix();
+    }
+
+    const desiredPos = new THREE.Vector3(
+      local.x - fx * 34,
+      16,
+      local.y - fz * 34
+    );
+    const desiredLook = new THREE.Vector3(
+      local.x + fx * 28,
+      6.5,
+      local.y + fz * 28
+    );
+
+    this.camPos.lerp(desiredPos, Math.min(1, dt * 10));
+    this.camLook.lerp(desiredLook, Math.min(1, dt * 14));
+
+    if (this.cameraShake > 0.05) {
+      const sx = (Math.random() - 0.5) * this.cameraShake;
+      const sy = (Math.random() - 0.5) * this.cameraShake * 0.7;
+      const sz = (Math.random() - 0.5) * this.cameraShake;
+      this.camera.position.set(
+        this.camPos.x + sx,
+        this.camPos.y + sy,
+        this.camPos.z + sz
+      );
+      this.cameraShake = lerp(this.cameraShake, 0, Math.min(1, dt * 12));
+    } else {
+      this.camera.position.copy(this.camPos);
+    }
+
+    this.camera.lookAt(this.camLook);
+  }
+
+  private computeLocalPosition(): number {
+    const list = Array.from(this.racers.values());
+    list.sort((a, b) => {
+      if (a.finished && b.finished) return a.finishTimeMs - b.finishTimeMs;
+      if (a.finished) return -1;
+      if (b.finished) return 1;
+      if (a.lap !== b.lap) return b.lap - a.lap;
+      if (a.checkpointIndex !== b.checkpointIndex) {
+        return b.checkpointIndex - a.checkpointIndex;
+      }
+      const nextCp =
+        TRACK.checkpoints[a.checkpointIndex % TRACK.checkpoints.length];
+      if (!nextCp) return 0;
+      return (
+        Math.hypot(a.x - nextCp.x, a.y - nextCp.y) -
+        Math.hypot(b.x - nextCp.x, b.y - nextCp.y)
+      );
+    });
+
+    const idx = list.findIndex((r) => r.isLocal);
+    return idx >= 0 ? idx + 1 : 1;
+  }
+
+  private emitHudIfNeeded(now: number): void {
+    if (!this.callbacks?.onHudUpdate) return;
+    if (now - this.lastHudEmitAt < HUD_EMIT_INTERVAL_MS) return;
+    this.lastHudEmitAt = now;
+
+    const local = this.racers.get(this.room.sessionId);
+    this.callbacks.onHudUpdate({
+      lap: local?.lap ?? 1,
+      totalLaps: LAPS_TO_WIN,
+      position: this.computeLocalPosition(),
+      totalRacers: Math.max(1, this.racers.size),
+      speed: Math.round(Math.abs(local?.speed ?? 0)),
+      boostFuel: Math.round(local?.boostFuel ?? 100),
+      phase: this.phase,
+      countdown: this.countdown,
+      elapsedMs: this.elapsedMs
+    });
+  }
+
+  dispose(): void {
+    cancelAnimationFrame(this.rafId);
+    this.resizeObserver.disconnect();
+    window.removeEventListener('keydown', this.handleKeyDown);
+    window.removeEventListener('keyup', this.handleKeyUp);
+
+    for (const unsub of this.unsubscribeCallbacks) {
+      if (typeof unsub === 'function') {
+        unsub();
+      }
+    }
+    this.unsubscribeCallbacks = [];
+
+    for (const racer of this.racers.values()) {
+      this.scene.remove(racer.visual.root);
+      racer.visual.dispose();
+    }
+    this.racers.clear();
+
+    this.particles.dispose();
+    this.track3d.dispose();
+    this.renderer.dispose();
+    if (this.renderer.domElement.parentElement === this.container) {
+      this.container.removeChild(this.renderer.domElement);
+    }
+  }
+}
