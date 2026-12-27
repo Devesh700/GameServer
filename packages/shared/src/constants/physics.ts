@@ -19,6 +19,11 @@ export interface VehiclePhysicsConfig {
   boostMultiplier: number;
   boostDrainPerSec: number;
   boostRegenPerSec: number;
+  driftTurnMultiplier: number;
+  driftSpeedRetention: number;
+  driftNitroGainPerSec: number;
+  miniTurboThreshold: number;
+  miniTurboBoostMultiplier: number;
 }
 
 export const VEHICLE_PHYSICS: Record<GameSlug, VehiclePhysicsConfig> = {
@@ -32,7 +37,12 @@ export const VEHICLE_PHYSICS: Record<GameSlug, VehiclePhysicsConfig> = {
     offTrackMultiplier: 0.55,
     boostMultiplier: 1.38,
     boostDrainPerSec: 35,
-    boostRegenPerSec: 12
+    boostRegenPerSec: 12,
+    driftTurnMultiplier: 1.45,
+    driftSpeedRetention: 0.92,
+    driftNitroGainPerSec: 18,
+    miniTurboThreshold: 40,
+    miniTurboBoostMultiplier: 1.25
   },
   'motor-race': {
     maxSpeed: 500,
@@ -44,6 +54,11 @@ export const VEHICLE_PHYSICS: Record<GameSlug, VehiclePhysicsConfig> = {
     offTrackMultiplier: 0.48,
     boostMultiplier: 1.45,
     boostDrainPerSec: 40,
-    boostRegenPerSec: 15
+    boostRegenPerSec: 15,
+    driftTurnMultiplier: 1.38,
+    driftSpeedRetention: 0.94,
+    driftNitroGainPerSec: 22,
+    miniTurboThreshold: 35,
+    miniTurboBoostMultiplier: 1.3
   }
 };

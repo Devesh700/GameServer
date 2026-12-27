@@ -6,6 +6,7 @@ export interface PlayerInput {
   brake: boolean;
   steer: -1 | 0 | 1;
   boost: boolean;
+  drift?: boolean;
 }
 
 export type ClientMessageType = 'input' | 'ready' | 'rematch';
@@ -40,6 +41,8 @@ export interface VehicleStateSnapshot {
   finished: boolean;
   finishTimeMs: number;
   vehicleColor: string;
+  isDrifting?: boolean;
+  driftCharge?: number;
 }
 
 export interface RaceFinishedEvent {

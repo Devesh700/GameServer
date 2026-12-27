@@ -83,6 +83,7 @@ export abstract class BaseRaceRoom extends Room<RaceState> {
 
   private players = new Map<string, PlayerRuntime>();
   private bots = new Map<string, BotRuntime>();
+  private miniTurboTimers = new Map<string, number>();
   private botFillTimer: ReturnType<typeof setTimeout> | null = null;
   private countdownTimer: ReturnType<typeof setInterval> | null = null;
   private raceStartedAt: Date | null = null;
@@ -256,7 +257,8 @@ export abstract class BaseRaceRoom extends Room<RaceState> {
       throttle: Boolean(raw.throttle),
       brake: Boolean(raw.brake),
       steer,
-      boost: Boolean(raw.boost)
+      boost: Boolean(raw.boost),
+      drift: Boolean(raw.drift)
     };
   }
 
@@ -393,6 +395,9 @@ export abstract class BaseRaceRoom extends Room<RaceState> {
       vehicle.finishTimeMs = 0;
       vehicle.isReady = vehicle.isBot;
       vehicle.lastProcessedSeq = 0;
+      vehicle.isDrifting = false;
+      vehicle.driftCharge = 0;
+      this.miniTurboTimers.delete(vehicle.sessionId);
 
       const player = this.players.get(vehicle.sessionId);
       if (player) {
@@ -610,17 +615,57 @@ export abstract class BaseRaceRoom extends Room<RaceState> {
     const onTrack = this.isOnTrack(vehicle.x, vehicle.y);
     const surfaceMult = onTrack ? 1 : phys.offTrackMultiplier;
 
+    const wantsDrift = Boolean(input.drift) || (input.brake && input.steer !== 0);
+    const canDrift =
+      wantsDrift &&
+      vehicle.speed >= phys.maxSpeed * 0.35 &&
+      (input.steer !== 0 || vehicle.isDrifting);
+
+    if (canDrift) {
+      vehicle.isDrifting = true;
+      vehicle.driftCharge = Math.min(100, vehicle.driftCharge + 55 * dt);
+      vehicle.boostFuel = Math.min(100, vehicle.boostFuel + phys.driftNitroGainPerSec * dt);
+    } else if (vehicle.isDrifting) {
+      if (vehicle.driftCharge >= phys.miniTurboThreshold) {
+        this.miniTurboTimers.set(vehicle.sessionId, 0.9);
+        vehicle.speed = Math.max(vehicle.speed, phys.maxSpeed * phys.miniTurboBoostMultiplier);
+      }
+      vehicle.isDrifting = false;
+      vehicle.driftCharge = 0;
+    }
+
+    let miniTurboMult = 1;
+    const miniTurboRemaining = this.miniTurboTimers.get(vehicle.sessionId) ?? 0;
+    if (miniTurboRemaining > 0) {
+      const nextRemaining = Math.max(0, miniTurboRemaining - dt);
+      if (nextRemaining > 0) {
+        this.miniTurboTimers.set(vehicle.sessionId, nextRemaining);
+      } else {
+        this.miniTurboTimers.delete(vehicle.sessionId);
+      }
+      miniTurboMult = phys.miniTurboBoostMultiplier;
+    }
+
     const isBoosting = input.boost && input.throttle && vehicle.boostFuel > 0;
     if (isBoosting) {
       vehicle.boostFuel = Math.max(0, vehicle.boostFuel - phys.boostDrainPerSec * dt);
-    } else {
+    } else if (!vehicle.isDrifting) {
       vehicle.boostFuel = Math.min(100, vehicle.boostFuel + phys.boostRegenPerSec * dt);
     }
 
-    const boostMult = isBoosting ? phys.boostMultiplier : 1;
-    const effectiveMaxSpeed = phys.maxSpeed * surfaceMult * boostMult;
+    const boostMult = Math.max(isBoosting ? phys.boostMultiplier : 1, miniTurboMult);
+    const driftSpeedMult = vehicle.isDrifting && boostMult === 1 ? phys.driftSpeedRetention : 1;
+    const effectiveMaxSpeed = phys.maxSpeed * surfaceMult * boostMult * driftSpeedMult;
 
-    if (input.throttle) {
+    if (vehicle.isDrifting) {
+      // Maintain momentum while sliding through the turn
+      const targetDriftSpeed = phys.maxSpeed * surfaceMult * phys.driftSpeedRetention;
+      if (vehicle.speed < targetDriftSpeed && input.throttle) {
+        vehicle.speed += phys.acceleration * 0.85 * dt;
+      } else if (vehicle.speed > effectiveMaxSpeed) {
+        vehicle.speed = Math.max(effectiveMaxSpeed, vehicle.speed - phys.friction * 0.7 * dt);
+      }
+    } else if (input.throttle) {
       vehicle.speed += phys.acceleration * boostMult * dt;
     } else if (input.brake) {
       if (vehicle.speed > 0) {
@@ -644,8 +689,9 @@ export abstract class BaseRaceRoom extends Room<RaceState> {
 
     const speedRatio = Math.min(1, Math.abs(vehicle.speed) / 90);
     const turnDir = vehicle.speed >= 0 ? 1 : -1;
+    const turnMult = vehicle.isDrifting ? phys.driftTurnMultiplier : 1;
     vehicle.angle = normalizeAngle(
-      vehicle.angle + input.steer * phys.turnRateRad * speedRatio * turnDir * dt
+      vehicle.angle + input.steer * phys.turnRateRad * turnMult * speedRatio * turnDir * dt
     );
 
     vehicle.x += Math.cos(vehicle.angle) * vehicle.speed * dt;

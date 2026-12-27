@@ -17,6 +17,8 @@ export class VehicleSchema extends Schema {
   @type('number') finishTimeMs: number = 0;
   @type('string') vehicleColor: string = '#3b82f6';
   @type('number') lastProcessedSeq: number = 0;
+  @type('boolean') isDrifting: boolean = false;
+  @type('number') driftCharge: number = 0;
 }
 
 export class RaceState extends Schema {
