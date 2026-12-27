@@ -1,7 +1,9 @@
 import * as THREE from 'three';
 import type { Room } from 'colyseus.js';
 import {
+  getGear,
   LAPS_TO_WIN,
+  speedToKmh,
   TRACKS,
   VEHICLE_PHYSICS,
   type PlayerInput,
@@ -27,9 +29,13 @@ interface RacerRuntime {
   isBot: boolean;
   x: number;
   y: number;
+  vx: number;
+  vy: number;
+  steerSmoothed: number;
   angle: number;
   speed: number;
   lean: number;
+  pitch: number;
   slipAngle: number;
   boostFuel: number;
   isBoosting: boolean;
@@ -72,21 +78,25 @@ function clamp(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v));
 }
 
-function pointToSegmentDistSq(p: Vec2, a: Vec2, b: Vec2): number {
+function closestPointOnSegment(
+  p: Vec2,
+  a: Vec2,
+  b: Vec2
+): { x: number; y: number; distSq: number } {
   const dx = b.x - a.x;
   const dy = b.y - a.y;
   const lenSq = dx * dx + dy * dy;
   if (lenSq === 0) {
     const px = p.x - a.x;
     const py = p.y - a.y;
-    return px * px + py * py;
+    return { x: a.x, y: a.y, distSq: px * px + py * py };
   }
   const t = Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq));
   const projX = a.x + t * dx;
   const projY = a.y + t * dy;
   const distX = p.x - projX;
   const distY = p.y - projY;
-  return distX * distX + distY * distY;
+  return { x: projX, y: projY, distSq: distX * distX + distY * distY };
 }
 
 function isPointOnTrack(x: number, y: number): boolean {
@@ -97,7 +107,7 @@ function isPointOnTrack(x: number, y: number): boolean {
   for (let i = 0; i < waypoints.length; i++) {
     const a = waypoints[i];
     const b = waypoints[(i + 1) % waypoints.length];
-    if (pointToSegmentDistSq(pos, a, b) <= halfRoadSq) {
+    if (closestPointOnSegment(pos, a, b).distSq <= halfRoadSq) {
       return true;
     }
   }
@@ -155,7 +165,7 @@ export class MotorRaceEngine {
     this.scene.background = new THREE.Color(0x090d18);
     this.scene.fog = new THREE.FogExp2(0x090d18, 0.00082);
 
-    this.camera = new THREE.PerspectiveCamera(62, width / height, 1, 2600);
+    this.camera = new THREE.PerspectiveCamera(64, width / height, 1, 2600);
 
     this.renderer = new THREE.WebGLRenderer({
       antialias: true,
@@ -165,7 +175,6 @@ export class MotorRaceEngine {
     this.renderer.setSize(width, height);
     this.container.appendChild(this.renderer.domElement);
 
-    // Sunset / night asphalt lighting
     const hemi = new THREE.HemisphereLight(0x93c5fd, 0x1e293b, 1.15);
     this.scene.add(hemi);
 
@@ -282,9 +291,13 @@ export class MotorRaceEngine {
           isBot: Boolean(snap.isBot),
           x: snap.x,
           y: snap.y,
+          vx: Math.cos(snap.angle) * snap.speed,
+          vy: Math.sin(snap.angle) * snap.speed,
+          steerSmoothed: 0,
           angle: snap.angle,
           speed: snap.speed,
           lean: 0,
+          pitch: 0,
           slipAngle: 0,
           boostFuel: snap.boostFuel ?? 100,
           isBoosting: false,
@@ -322,20 +335,24 @@ export class MotorRaceEngine {
           racer.y = racer.targetY;
           racer.angle = racer.targetAngle;
           racer.speed = racer.targetSpeed;
+          racer.vx = Math.cos(racer.angle) * racer.speed;
+          racer.vy = Math.sin(racer.angle) * racer.speed;
           racer.isDrifting = racer.targetDrifting;
           racer.driftCharge = racer.targetDriftCharge;
         } else {
           const err = Math.hypot(racer.targetX - racer.x, racer.targetY - racer.y);
-          if (err > 85) {
+          if (err > 95) {
             racer.x = racer.targetX;
             racer.y = racer.targetY;
             racer.angle = racer.targetAngle;
             racer.speed = racer.targetSpeed;
+            racer.vx = Math.cos(racer.angle) * racer.speed;
+            racer.vy = Math.sin(racer.angle) * racer.speed;
           } else {
-            racer.x = lerp(racer.x, racer.targetX, 0.18);
-            racer.y = lerp(racer.y, racer.targetY, 0.18);
+            racer.x = lerp(racer.x, racer.targetX, 0.16);
+            racer.y = lerp(racer.y, racer.targetY, 0.16);
             racer.angle = lerpAngle(racer.angle, racer.targetAngle, 0.2);
-            racer.speed = lerp(racer.speed, racer.targetSpeed, 0.25);
+            racer.speed = lerp(racer.speed, racer.targetSpeed, 0.22);
           }
         }
       }
@@ -434,18 +451,33 @@ export class MotorRaceEngine {
 
     for (const racer of this.racers.values()) {
       let targetLean = 0;
+      let targetPitch = 0;
       let isBraking = false;
 
       if (racer.isLocal && this.phase === 'racing' && !racer.finished) {
+        const prevSpeed = racer.speed;
         this.stepLocalPrediction(racer, localInput, dt, now);
-        targetLean = Math.abs(racer.speed) > 40 ? localInput.steer : 0;
+
+        const speedScale = Math.min(1, Math.abs(racer.speed) / 220);
+        targetLean = racer.steerSmoothed * speedScale;
         isBraking = localInput.brake && !racer.isDrifting;
         racer.isBoosting =
           (localInput.boost && localInput.throttle && racer.boostFuel > 0) ||
           now < this.boostPadFlashUntil ||
           now < this.miniTurboUntil;
+
+        // Weight transfer: wheelie lift on hard accel/nitro, front dive on braking
+        const accelDelta = (racer.speed - prevSpeed) / dt;
+        if (racer.isBoosting) {
+          targetPitch = 0.14;
+        } else if (isBraking && racer.speed > 40) {
+          targetPitch = -0.12;
+        } else {
+          targetPitch = clamp(accelDelta * 0.00018, -0.1, 0.1);
+        }
       } else {
         const prevAngle = racer.angle;
+        const prevSpeed = racer.speed;
         racer.x = lerp(racer.x, racer.targetX, Math.min(1, dt * 14));
         racer.y = lerp(racer.y, racer.targetY, Math.min(1, dt * 14));
         racer.angle = lerpAngle(racer.angle, racer.targetAngle, Math.min(1, dt * 14));
@@ -456,11 +488,13 @@ export class MotorRaceEngine {
         const angularDelta = normalizeAngle(racer.targetAngle - prevAngle);
         targetLean = clamp(angularDelta * 10, -1, 1);
         racer.isBoosting = racer.speed > PHYSICS.maxSpeed * 1.05;
+        targetPitch = clamp((racer.speed - prevSpeed) * 0.001, -0.09, 0.1);
       }
 
-      // Deep knee-down lean when drifting + rear-wheel power-slide slip angle
-      const maxLeanRad = racer.isDrifting ? 0.66 : 0.48;
+      // Progressive knee-down lean + rear-wheel power-slide slip + pitch weight transfer
+      const maxLeanRad = racer.isDrifting ? 0.68 : 0.52;
       racer.lean = lerp(racer.lean, targetLean, Math.min(1, dt * 11));
+      racer.pitch = lerp(racer.pitch, targetPitch, Math.min(1, dt * 10));
       const targetSlip = racer.isDrifting ? -racer.lean * 0.28 : 0;
       racer.slipAngle = lerp(racer.slipAngle, targetSlip, Math.min(1, dt * 10));
 
@@ -468,17 +502,15 @@ export class MotorRaceEngine {
       racer.visual.root.rotation.y = -racer.angle;
       racer.visual.slipGroup.rotation.y = racer.slipAngle;
       racer.visual.leanGroup.rotation.x = racer.lean * maxLeanRad;
+      racer.visual.pitchGroup.rotation.z = racer.pitch;
 
-      // Spin wheels proportional to speed
       const wheelSpin = (racer.speed * dt) / 3.2;
       racer.visual.frontWheel.rotation.z -= wheelSpin;
       racer.visual.rearWheel.rotation.z -= wheelSpin;
 
-      // Brake taillight + additive halo
       racer.visual.tailLightMat.emissiveIntensity = isBraking ? 2.6 : 0.85;
       racer.visual.tailHaloMat.opacity = isBraking ? 0.85 : 0.35;
 
-      // Drift FX: fading rear-tire skid marks, tire smoke & peg/exhaust sparks
       if (racer.isDrifting && canSpawnDriftFx) {
         const rearX = racer.x - Math.cos(racer.angle) * 8;
         const rearZ = racer.y - Math.sin(racer.angle) * 8;
@@ -487,7 +519,6 @@ export class MotorRaceEngine {
         this.particles.spawnDriftSparks(rearX, rearZ, racer.angle, racer.driftCharge);
       }
 
-      // Nitro exhaust flames + additive halo + particle trail
       racer.visual.flameLeft.visible = racer.isBoosting;
       racer.visual.flameRight.visible = racer.isBoosting;
       racer.visual.exhaustHalo.visible = racer.isBoosting;
@@ -513,10 +544,33 @@ export class MotorRaceEngine {
     const onTrack = isPointOnTrack(racer.x, racer.y);
     const surfaceMult = onTrack ? 1 : PHYSICS.offTrackMultiplier;
 
+    // Progressive steering ramp
+    const rampRate =
+      input.steer === 0 ? PHYSICS.steerRampRate * 1.4 : PHYSICS.steerRampRate;
+    const steerDelta = input.steer - racer.steerSmoothed;
+    const maxStep = rampRate * dt;
+    if (Math.abs(steerDelta) <= maxStep) {
+      racer.steerSmoothed = input.steer;
+    } else {
+      racer.steerSmoothed += Math.sign(steerDelta) * maxStep;
+    }
+
+    // Decompose velocity into forward & lateral components
+    let fx = Math.cos(racer.angle);
+    let fy = Math.sin(racer.angle);
+    let rx = -fy;
+    let ry = fx;
+
+    let forwardSpeed = racer.vx * fx + racer.vy * fy;
+    let lateralSpeed = racer.vx * rx + racer.vy * ry;
+
     // Drift / Power-Slide state
     const wantsDrift =
       Boolean(input.drift) || (input.brake && input.steer !== 0);
-    const canDrift = wantsDrift && Math.abs(racer.speed) > PHYSICS.maxSpeed * 0.35;
+    const canDrift =
+      wantsDrift &&
+      forwardSpeed >= PHYSICS.maxSpeed * 0.35 &&
+      (input.steer !== 0 || racer.isDrifting);
 
     if (canDrift) {
       racer.isDrifting = true;
@@ -525,20 +579,20 @@ export class MotorRaceEngine {
         100,
         racer.boostFuel + PHYSICS.driftNitroGainPerSec * dt
       );
-    } else {
-      if (
-        racer.isDrifting &&
-        racer.driftCharge >= PHYSICS.miniTurboThreshold
-      ) {
+    } else if (racer.isDrifting) {
+      if (racer.driftCharge >= PHYSICS.miniTurboThreshold) {
         this.miniTurboUntil = now + 900;
-        racer.speed = Math.max(
-          racer.speed,
+        forwardSpeed = Math.max(
+          forwardSpeed,
           PHYSICS.maxSpeed * PHYSICS.miniTurboBoostMultiplier
         );
       }
       racer.isDrifting = false;
-      racer.driftCharge = Math.max(0, racer.driftCharge - 120 * dt);
+      racer.driftCharge = 0;
     }
+
+    const miniTurboMult =
+      now < this.miniTurboUntil ? PHYSICS.miniTurboBoostMultiplier : 1;
 
     const isBoosting = input.boost && input.throttle && racer.boostFuel > 0;
     if (isBoosting) {
@@ -547,67 +601,142 @@ export class MotorRaceEngine {
       racer.boostFuel = Math.min(100, racer.boostFuel + PHYSICS.boostRegenPerSec * dt);
     }
 
-    const miniTurboActive = now < this.miniTurboUntil;
-    const boostMult = isBoosting
-      ? PHYSICS.boostMultiplier
-      : miniTurboActive
-        ? PHYSICS.miniTurboBoostMultiplier
-        : 1;
-    const driftSpeedMult = racer.isDrifting ? PHYSICS.driftSpeedRetention : 1;
+    const boostMult = Math.max(
+      isBoosting ? PHYSICS.boostMultiplier : 1,
+      miniTurboMult
+    );
+    const driftSpeedMult =
+      racer.isDrifting && boostMult === 1 ? PHYSICS.driftSpeedRetention : 1;
     const effectiveMaxSpeed =
       PHYSICS.maxSpeed * surfaceMult * boostMult * driftSpeedMult;
 
-    if (input.throttle || racer.isDrifting) {
-      racer.speed += PHYSICS.acceleration * boostMult * dt;
+    // Torque curve: punchy low-end acceleration, smooth high-speed build-up
+    const speedFactor = Math.min(
+      1,
+      Math.abs(forwardSpeed) / Math.max(1, effectiveMaxSpeed)
+    );
+    const torqueScale = 1.25 - 0.55 * speedFactor;
+
+    if (racer.isDrifting) {
+      const targetDriftSpeed =
+        PHYSICS.maxSpeed * surfaceMult * PHYSICS.driftSpeedRetention;
+      if (forwardSpeed < targetDriftSpeed && input.throttle) {
+        forwardSpeed += PHYSICS.acceleration * 0.85 * torqueScale * dt;
+      } else if (forwardSpeed > effectiveMaxSpeed) {
+        forwardSpeed = Math.max(
+          effectiveMaxSpeed,
+          forwardSpeed - PHYSICS.friction * 0.7 * dt
+        );
+      }
+    } else if (input.throttle) {
+      forwardSpeed += PHYSICS.acceleration * boostMult * torqueScale * dt;
     } else if (input.brake) {
-      if (racer.speed > 0) {
-        racer.speed -= PHYSICS.brakeDeceleration * dt;
+      if (forwardSpeed > 0) {
+        forwardSpeed -= PHYSICS.brakeDeceleration * dt;
       } else {
-        racer.speed -= PHYSICS.acceleration * 0.6 * dt;
+        forwardSpeed -= PHYSICS.acceleration * 0.6 * dt;
       }
     } else {
-      if (racer.speed > 0) {
-        racer.speed = Math.max(0, racer.speed - PHYSICS.friction * dt);
-      } else if (racer.speed < 0) {
-        racer.speed = Math.min(0, racer.speed + PHYSICS.friction * dt);
+      if (forwardSpeed > 0) {
+        forwardSpeed = Math.max(0, forwardSpeed - PHYSICS.friction * dt);
+      } else if (forwardSpeed < 0) {
+        forwardSpeed = Math.min(0, forwardSpeed + PHYSICS.friction * dt);
       }
     }
 
-    if (!onTrack && racer.speed > effectiveMaxSpeed) {
-      racer.speed = Math.max(
+    if (!onTrack && forwardSpeed > effectiveMaxSpeed) {
+      forwardSpeed = Math.max(
         effectiveMaxSpeed,
-        racer.speed - PHYSICS.friction * 2.2 * dt
+        forwardSpeed - PHYSICS.friction * 2.2 * dt
       );
     }
 
-    racer.speed = clamp(racer.speed, -PHYSICS.reverseMaxSpeed, effectiveMaxSpeed);
+    forwardSpeed = clamp(forwardSpeed, -PHYSICS.reverseMaxSpeed, effectiveMaxSpeed);
 
-    const speedRatio = Math.min(1, Math.abs(racer.speed) / 90);
-    const turnDir = racer.speed >= 0 ? 1 : -1;
+    // Speed-sensitive turn rate with high-speed stability
+    const speedRatio = Math.min(1, Math.abs(forwardSpeed) / 110);
+    const highSpeedStability =
+      1 - 0.25 * Math.min(1, Math.abs(forwardSpeed) / PHYSICS.maxSpeed);
+    const turnDir = forwardSpeed >= -5 ? 1 : -1;
     const turnMult = racer.isDrifting ? PHYSICS.driftTurnMultiplier : 1;
     racer.angle = normalizeAngle(
       racer.angle +
-        input.steer * PHYSICS.turnRateRad * turnMult * speedRatio * turnDir * dt
+        racer.steerSmoothed *
+          PHYSICS.turnRateRad *
+          turnMult *
+          speedRatio *
+          highSpeedStability *
+          turnDir *
+          dt
     );
 
-    const nextX = racer.x + Math.cos(racer.angle) * racer.speed * dt;
-    const nextY = racer.y + Math.sin(racer.angle) * racer.speed * dt;
+    // Recompute basis & apply lateral grip (high normal grip, lower drift grip)
+    fx = Math.cos(racer.angle);
+    fy = Math.sin(racer.angle);
+    rx = -fy;
+    ry = fx;
 
-    if (
-      nextX < 24 ||
-      nextX > TRACK.worldWidth - 24 ||
-      nextY < 24 ||
-      nextY > TRACK.worldHeight - 24
-    ) {
-      if (now - this.lastBumpAt > 350) {
-        this.lastBumpAt = now;
-        this.cameraShake = Math.max(this.cameraShake, 2.2);
-        this.particles.spawnSparkBurst(racer.x, 5, racer.y, 14);
+    const grip =
+      (racer.isDrifting ? PHYSICS.driftLateralGrip : PHYSICS.lateralGrip) *
+      (onTrack ? 1 : 0.75);
+    lateralSpeed *= Math.exp(-grip * dt);
+
+    racer.vx = fx * forwardSpeed + rx * lateralSpeed;
+    racer.vy = fy * forwardSpeed + ry * lateralSpeed;
+    racer.speed = forwardSpeed;
+
+    racer.x += racer.vx * dt;
+    racer.y += racer.vy * dt;
+
+    // Outer barrier corridor clamp (matching BaseRaceRoom.applyOuterBarrier)
+    let bounced = false;
+    const maxCorridorDist = TRACK.roadWidth / 2 + 75;
+    if (TRACK.waypoints.length >= 2) {
+      const pos = { x: racer.x, y: racer.y };
+      let bestDistSq = Infinity;
+      let bestProjX = racer.x;
+      let bestProjY = racer.y;
+      for (let i = 0; i < TRACK.waypoints.length; i++) {
+        const a = TRACK.waypoints[i];
+        const b = TRACK.waypoints[(i + 1) % TRACK.waypoints.length];
+        const hit = closestPointOnSegment(pos, a, b);
+        if (hit.distSq < bestDistSq) {
+          bestDistSq = hit.distSq;
+          bestProjX = hit.x;
+          bestProjY = hit.y;
+        }
+      }
+      if (bestDistSq > maxCorridorDist * maxCorridorDist) {
+        const dist = Math.sqrt(bestDistSq);
+        const nx = (racer.x - bestProjX) / dist;
+        const ny = (racer.y - bestProjY) / dist;
+        racer.x = bestProjX + nx * maxCorridorDist;
+        racer.y = bestProjY + ny * maxCorridorDist;
+        bounced = true;
       }
     }
 
-    racer.x = clamp(nextX, 24, TRACK.worldWidth - 24);
-    racer.y = clamp(nextY, 24, TRACK.worldHeight - 24);
+    if (
+      racer.x < 24 ||
+      racer.x > TRACK.worldWidth - 24 ||
+      racer.y < 24 ||
+      racer.y > TRACK.worldHeight - 24
+    ) {
+      racer.x = clamp(racer.x, 24, TRACK.worldWidth - 24);
+      racer.y = clamp(racer.y, 24, TRACK.worldHeight - 24);
+      bounced = true;
+    }
+
+    if (bounced) {
+      racer.speed *= 0.65;
+      racer.vx *= 0.65;
+      racer.vy *= 0.65;
+      if (now - this.lastBumpAt > 350) {
+        this.lastBumpAt = now;
+        this.cameraShake = Math.max(this.cameraShake, 2.4);
+        this.particles.spawnSparkBurst(racer.x, 5, racer.y, 14);
+      }
+    }
 
     // Nitro pads
     const vehicleRadius = 14;
@@ -618,6 +747,8 @@ export class MotorRaceEngine {
       if (dx * dx + dy * dy <= hitR * hitR) {
         racer.boostFuel = Math.min(100, racer.boostFuel + 45);
         racer.speed = Math.max(racer.speed, PHYSICS.maxSpeed * PHYSICS.boostMultiplier);
+        racer.vx = Math.cos(racer.angle) * racer.speed;
+        racer.vy = Math.sin(racer.angle) * racer.speed;
         this.boostPadFlashUntil = now + 650;
         break;
       }
@@ -632,6 +763,8 @@ export class MotorRaceEngine {
         if (dx * dx + dy * dy <= hitR * hitR) {
           this.lastObstacleHitAt = now;
           racer.speed *= 0.55;
+          racer.vx *= 0.55;
+          racer.vy *= 0.55;
           this.cameraShake = Math.max(this.cameraShake, 3.8);
           this.particles.spawnSparkBurst(obs.x, 7, obs.y, 20);
           break;
@@ -645,7 +778,7 @@ export class MotorRaceEngine {
         if (other.sessionId === racer.sessionId) continue;
         const dx = racer.x - other.x;
         const dy = racer.y - other.y;
-        if (dx * dx + dy * dy <= 28 * 28) {
+        if (dx * dx + dy * dy <= 32 * 32) {
           this.lastBumpAt = now;
           this.cameraShake = Math.max(this.cameraShake, 2.8);
           this.particles.spawnSparkBurst(
@@ -666,23 +799,27 @@ export class MotorRaceEngine {
 
     const fx = Math.cos(local.angle);
     const fz = Math.sin(local.angle);
+    const speedRatio = clamp(Math.abs(local.speed) / PHYSICS.maxSpeed, 0, 1.35);
 
-    // Dynamic FOV punch when boosting
-    const targetFov = local.isBoosting ? 75 : 62;
+    // Dynamic FOV widening (64 -> 85 deg) & pull-back at high speed / nitro
+    const targetFov = local.isBoosting
+      ? 85
+      : 64 + Math.min(1, speedRatio) * 14;
     if (Math.abs(this.camera.fov - targetFov) > 0.05) {
       this.camera.fov = lerp(this.camera.fov, targetFov, Math.min(1, dt * 8));
       this.camera.updateProjectionMatrix();
     }
 
+    const pullBack = 32 + speedRatio * 5 + (local.isBoosting ? 3 : 0);
     const desiredPos = new THREE.Vector3(
-      local.x - fx * 34,
-      16,
-      local.y - fz * 34
+      local.x - fx * pullBack,
+      15.5 + speedRatio * 1.5,
+      local.y - fz * pullBack
     );
     const desiredLook = new THREE.Vector3(
-      local.x + fx * 28,
+      local.x + fx * 30,
       6.5,
-      local.y + fz * 28
+      local.y + fz * 30
     );
 
     this.camPos.lerp(desiredPos, Math.min(1, dt * 10));
@@ -704,10 +841,9 @@ export class MotorRaceEngine {
 
     this.camera.lookAt(this.camLook);
 
-    // High-speed wind/speed streaks when boosting or at top speed
-    if (local.isBoosting || Math.abs(local.speed) > PHYSICS.maxSpeed * 0.88) {
+    if (local.isBoosting || Math.abs(local.speed) > PHYSICS.maxSpeed * 0.85) {
       this.streakAccum += dt;
-      const interval = local.isBoosting ? 0.025 : 0.06;
+      const interval = local.isBoosting ? 0.022 : 0.055;
       if (this.streakAccum >= interval && now > 0) {
         this.streakAccum = 0;
         this.particles.spawnSpeedStreak(
@@ -750,12 +886,14 @@ export class MotorRaceEngine {
     this.lastHudEmitAt = now;
 
     const local = this.racers.get(this.room.sessionId);
+    const rawSpeed = local?.speed ?? 0;
     this.callbacks.onHudUpdate({
       lap: local?.lap ?? 1,
       totalLaps: LAPS_TO_WIN,
       position: this.computeLocalPosition(),
       totalRacers: Math.max(1, this.racers.size),
-      speed: Math.round(Math.abs(local?.speed ?? 0)),
+      speed: speedToKmh(rawSpeed, 'motor-race'),
+      gear: getGear(rawSpeed, PHYSICS.maxSpeed),
       boostFuel: Math.round(local?.boostFuel ?? 100),
       phase: this.phase,
       countdown: this.countdown,

@@ -4,6 +4,7 @@ export interface Bike3DVisual {
   root: THREE.Group;
   slipGroup: THREE.Group;
   leanGroup: THREE.Group;
+  pitchGroup: THREE.Group;
   frontWheel: THREE.Mesh;
   rearWheel: THREE.Mesh;
   flameLeft: THREE.Mesh;
@@ -114,8 +115,10 @@ export function createBike3D(
   const root = new THREE.Group();
   const slipGroup = new THREE.Group();
   const leanGroup = new THREE.Group();
+  const pitchGroup = new THREE.Group();
   root.add(slipGroup);
   slipGroup.add(leanGroup);
+  leanGroup.add(pitchGroup);
 
   const { shadowTex, beamTex, haloTex } = getSharedBikeTextures();
 
@@ -200,43 +203,43 @@ export function createBike3D(
 
   const rearWheel = new THREE.Mesh(wheelGeo, tireMat);
   rearWheel.position.set(-7.5, 3.2, 0);
-  leanGroup.add(rearWheel);
+  pitchGroup.add(rearWheel);
 
   const frontWheel = new THREE.Mesh(wheelGeo, tireMat);
   frontWheel.position.set(8, 3.2, 0);
-  leanGroup.add(frontWheel);
+  pitchGroup.add(frontWheel);
 
   // Chassis / Engine block
   const chassis = new THREE.Mesh(new THREE.BoxGeometry(13, 4.2, 3.4), darkMetalMat);
   chassis.position.set(0, 4.5, 0);
-  leanGroup.add(chassis);
+  pitchGroup.add(chassis);
 
   // Main fairing & fuel tank
   const fairing = new THREE.Mesh(new THREE.BoxGeometry(14, 3.6, 4.2), fairingMat);
   fairing.position.set(1.5, 6.8, 0);
-  leanGroup.add(fairing);
+  pitchGroup.add(fairing);
 
   const nose = new THREE.Mesh(new THREE.ConeGeometry(2.6, 6, 8), fairingMat);
   nose.rotation.z = -Math.PI / 2;
   nose.position.set(10, 6.5, 0);
-  leanGroup.add(nose);
+  pitchGroup.add(nose);
 
   // Windscreen
   const windscreen = new THREE.Mesh(new THREE.BoxGeometry(4, 2.4, 3.2), glassMat);
   windscreen.position.set(6.5, 8.8, 0);
   windscreen.rotation.z = -0.55;
-  leanGroup.add(windscreen);
+  pitchGroup.add(windscreen);
 
   // Handlebars
   const handlebars = new THREE.Mesh(new THREE.CylinderGeometry(0.4, 0.4, 8, 8), darkMetalMat);
   handlebars.rotation.x = Math.PI / 2;
   handlebars.position.set(5.5, 8.5, 0);
-  leanGroup.add(handlebars);
+  pitchGroup.add(handlebars);
 
   // Headlight + additive halo
   const headlight = new THREE.Mesh(new THREE.BoxGeometry(1, 1.4, 2.2), headLightMat);
   headlight.position.set(12.2, 6.4, 0);
-  leanGroup.add(headlight);
+  pitchGroup.add(headlight);
 
   const headHalo = new THREE.Mesh(
     new THREE.PlaneGeometry(7, 7),
@@ -251,39 +254,39 @@ export function createBike3D(
   );
   headHalo.rotation.y = Math.PI / 2;
   headHalo.position.set(12.9, 6.4, 0);
-  leanGroup.add(headHalo);
+  pitchGroup.add(headHalo);
 
   // Taillight + additive glow halo
   const taillight = new THREE.Mesh(new THREE.BoxGeometry(1, 1.2, 2.4), tailLightMat);
   taillight.position.set(-6.8, 7.2, 0);
-  leanGroup.add(taillight);
+  pitchGroup.add(taillight);
 
   const tailHalo = new THREE.Mesh(new THREE.PlaneGeometry(7, 7), tailHaloMat);
   tailHalo.rotation.y = -Math.PI / 2;
   tailHalo.position.set(-7.6, 7.2, 0);
-  leanGroup.add(tailHalo);
+  pitchGroup.add(tailHalo);
 
   // Twin exhaust pipes + nitro flame cones + additive exhaust halo
   const exhaustGeo = new THREE.CylinderGeometry(0.6, 0.7, 5, 8);
   exhaustGeo.rotateZ(Math.PI / 2);
   const exL = new THREE.Mesh(exhaustGeo, darkMetalMat);
   exL.position.set(-7.5, 4.2, -2.2);
-  leanGroup.add(exL);
+  pitchGroup.add(exL);
   const exR = new THREE.Mesh(exhaustGeo, darkMetalMat);
   exR.position.set(-7.5, 4.2, 2.2);
-  leanGroup.add(exR);
+  pitchGroup.add(exR);
 
   const flameGeo = new THREE.ConeGeometry(1.15, 7, 8);
   flameGeo.rotateZ(Math.PI / 2);
   const flameLeft = new THREE.Mesh(flameGeo, flameMat);
   flameLeft.position.set(-13, 4.2, -2.2);
   flameLeft.visible = false;
-  leanGroup.add(flameLeft);
+  pitchGroup.add(flameLeft);
 
   const flameRight = new THREE.Mesh(flameGeo, flameMat);
   flameRight.position.set(-13, 4.2, 2.2);
   flameRight.visible = false;
-  leanGroup.add(flameRight);
+  pitchGroup.add(flameRight);
 
   const exhaustHalo = new THREE.Mesh(
     new THREE.PlaneGeometry(14, 14),
@@ -299,7 +302,7 @@ export function createBike3D(
   exhaustHalo.rotation.y = -Math.PI / 2;
   exhaustHalo.position.set(-12, 4.2, 0);
   exhaustHalo.visible = false;
-  leanGroup.add(exhaustHalo);
+  pitchGroup.add(exhaustHalo);
 
   // 3D Rider
   const jacketMat = new THREE.MeshStandardMaterial({
@@ -315,15 +318,15 @@ export function createBike3D(
   const torso = new THREE.Mesh(new THREE.BoxGeometry(6.5, 3.6, 4.6), jacketMat);
   torso.position.set(-0.5, 9.8, 0);
   torso.rotation.z = -0.35;
-  leanGroup.add(torso);
+  pitchGroup.add(torso);
 
   const helmet = new THREE.Mesh(new THREE.SphereGeometry(2.1, 14, 12), helmetMat);
   helmet.position.set(2.5, 11.8, 0);
-  leanGroup.add(helmet);
+  pitchGroup.add(helmet);
 
   const visor = new THREE.Mesh(new THREE.BoxGeometry(1.5, 1.2, 2.8), glassMat);
   visor.position.set(3.8, 11.8, 0);
-  leanGroup.add(visor);
+  pitchGroup.add(visor);
 
   // Nameplate Sprite
   const nameTex = createNameplateTexture(
@@ -340,6 +343,7 @@ export function createBike3D(
     root,
     slipGroup,
     leanGroup,
+    pitchGroup,
     frontWheel,
     rearWheel,
     flameLeft,

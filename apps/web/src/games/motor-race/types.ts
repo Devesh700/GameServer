@@ -8,6 +8,7 @@ export interface MotorRaceHudState {
   position: number;
   totalRacers: number;
   speed: number;
+  gear?: number;
   boostFuel: number;
   phase: RoomPhase;
   countdown: number;
