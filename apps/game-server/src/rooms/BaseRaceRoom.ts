@@ -1,0 +1,669 @@
+import { Room, type Client } from '@colyseus/core';
+import {
+  BOT_FILL_WAIT_MS,
+  COUNTDOWN_SECONDS,
+  GAME_CATALOG,
+  LAPS_TO_WIN,
+  MAX_INPUT_RATE_PER_SEC,
+  RECONNECT_GRACE_SECONDS,
+  SERVER_TICK_MS,
+  TRACKS,
+  VEHICLE_PHYSICS,
+  type GameSlug,
+  type JoinRoomOptions,
+  type MatchResultPayload,
+  type PlayerInput,
+  type TrackConfig,
+  type Vec2,
+  type VehiclePhysicsConfig
+} from '@gamehub/shared';
+import { RaceState, VehicleSchema } from '../schemas/RaceState.js';
+import { recordMatchResults } from '../services/supabase.js';
+
+interface PlayerRuntime {
+  userId: string | null;
+  latestInput: PlayerInput;
+  rateWindowStartMs: number;
+  rateCount: number;
+  lapStartMs: number;
+  bestLapMs: number | null;
+}
+
+interface BotRuntime {
+  waypointIndex: number;
+  laneOffset: number;
+  lapStartMs: number;
+  bestLapMs: number | null;
+}
+
+const BOT_NAMES = ['ApexBot', 'TurboBot', 'DriftBot', 'NitroBot', 'VortexBot'];
+const BOT_COLORS = ['#ef4444', '#10b981', '#eab308', '#a855f7', '#ec4899'];
+const ROOM_CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+function generateRoomCode(): string {
+  let code = '';
+  for (let i = 0; i < 6; i++) {
+    code += ROOM_CODE_CHARS[Math.floor(Math.random() * ROOM_CODE_CHARS.length)];
+  }
+  return code;
+}
+
+function normalizeAngle(angle: number): number {
+  let a = angle;
+  while (a > Math.PI) a -= Math.PI * 2;
+  while (a < -Math.PI) a += Math.PI * 2;
+  return a;
+}
+
+function pointToSegmentDistSq(p: Vec2, a: Vec2, b: Vec2): number {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq === 0) {
+    const px = p.x - a.x;
+    const py = p.y - a.y;
+    return px * px + py * py;
+  }
+  const t = Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq));
+  const projX = a.x + t * dx;
+  const projY = a.y + t * dy;
+  const distX = p.x - projX;
+  const distY = p.y - projY;
+  return distX * distX + distY * distY;
+}
+
+export abstract class BaseRaceRoom extends Room<RaceState> {
+  protected abstract readonly gameSlug: GameSlug;
+
+  override maxClients = 6;
+
+  private players = new Map<string, PlayerRuntime>();
+  private bots = new Map<string, BotRuntime>();
+  private botFillTimer: ReturnType<typeof setTimeout> | null = null;
+  private countdownTimer: ReturnType<typeof setInterval> | null = null;
+  private raceStartedAt: Date | null = null;
+  private botCounter = 0;
+
+  protected get track(): TrackConfig {
+    return TRACKS[this.gameSlug];
+  }
+
+  protected get physics(): VehiclePhysicsConfig {
+    return VEHICLE_PHYSICS[this.gameSlug];
+  }
+
+  override onCreate(options?: Partial<JoinRoomOptions>): void {
+    const catalogItem = GAME_CATALOG.find((item) => item.slug === this.gameSlug);
+    if (catalogItem) {
+      this.maxClients = catalogItem.maxPlayers;
+    }
+
+    const state = new RaceState();
+    state.gameSlug = this.gameSlug;
+    state.phase = 'waiting';
+    state.countdown = 0;
+    state.roomCode =
+      typeof options?.roomCode === 'string' && options.roomCode.trim().length > 0
+        ? options.roomCode.trim().toUpperCase().slice(0, 6)
+        : generateRoomCode();
+    this.setState(state);
+
+    void this.setMetadata({
+      gameSlug: this.gameSlug,
+      roomCode: state.roomCode
+    });
+
+    this.onMessage('input', (client, payload: unknown) => {
+      this.handleInputMessage(client, payload);
+    });
+
+    this.onMessage('ready', (client) => {
+      this.handleReadyMessage(client);
+    });
+
+    this.onMessage('rematch', (client) => {
+      this.handleRematchMessage(client);
+    });
+
+    this.setSimulationInterval((deltaTimeMs) => {
+      this.updateSimulation(deltaTimeMs);
+    }, SERVER_TICK_MS);
+  }
+
+  override onJoin(client: Client, options?: Partial<JoinRoomOptions>): void {
+    const spawnIndex = this.state.vehicles.size % this.track.spawnPoints.length;
+    const spawn = this.track.spawnPoints[spawnIndex];
+
+    const displayName =
+      typeof options?.displayName === 'string' && options.displayName.trim().length > 0
+        ? options.displayName.trim().slice(0, 20)
+        : `Racer-${client.sessionId.slice(0, 4)}`;
+
+    const vehicleColor =
+      typeof options?.vehicleColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(options.vehicleColor)
+        ? options.vehicleColor
+        : '#3b82f6';
+
+    const vehicle = new VehicleSchema();
+    vehicle.sessionId = client.sessionId;
+    vehicle.displayName = displayName;
+    vehicle.x = spawn.x;
+    vehicle.y = spawn.y;
+    vehicle.angle = spawn.angle;
+    vehicle.speed = 0;
+    vehicle.lap = 1;
+    vehicle.checkpointIndex = 0;
+    vehicle.boostFuel = 100;
+    vehicle.isBot = false;
+    vehicle.isReady = false;
+    vehicle.finished = false;
+    vehicle.finishTimeMs = 0;
+    vehicle.vehicleColor = vehicleColor;
+    vehicle.lastProcessedSeq = 0;
+
+    this.state.vehicles.set(client.sessionId, vehicle);
+    this.players.set(client.sessionId, {
+      userId: typeof options?.userId === 'string' ? options.userId : null,
+      latestInput: { seq: 0, throttle: false, brake: false, steer: 0, boost: false },
+      rateWindowStartMs: Date.now(),
+      rateCount: 0,
+      lapStartMs: 0,
+      bestLapMs: null
+    });
+
+    if (this.state.phase === 'waiting' && !this.botFillTimer) {
+      this.botFillTimer = setTimeout(() => {
+        this.botFillTimer = null;
+        if (this.state.phase === 'waiting' && this.players.size > 0) {
+          this.fillWithBots(4);
+          this.startCountdown();
+        }
+      }, BOT_FILL_WAIT_MS);
+    }
+  }
+
+  override async onLeave(client: Client, consented: boolean): Promise<void> {
+    const canReconnect =
+      !consented && (this.state.phase === 'countdown' || this.state.phase === 'racing');
+
+    if (canReconnect) {
+      try {
+        await this.allowReconnection(client, RECONNECT_GRACE_SECONDS);
+        return;
+      } catch {
+        // Reconnection timed out; fall through to remove player.
+      }
+    }
+
+    this.state.vehicles.delete(client.sessionId);
+    this.players.delete(client.sessionId);
+
+    if (this.players.size === 0) {
+      this.clearTimers();
+    }
+  }
+
+  override onDispose(): void {
+    this.clearTimers();
+  }
+
+  private clearTimers(): void {
+    if (this.botFillTimer) {
+      clearTimeout(this.botFillTimer);
+      this.botFillTimer = null;
+    }
+    if (this.countdownTimer) {
+      clearInterval(this.countdownTimer);
+      this.countdownTimer = null;
+    }
+  }
+
+  private handleInputMessage(client: Client, payload: unknown): void {
+    if (this.state.phase !== 'racing') {
+      return;
+    }
+
+    const runtime = this.players.get(client.sessionId);
+    if (!runtime) {
+      return;
+    }
+
+    const now = Date.now();
+    if (now - runtime.rateWindowStartMs >= 1000) {
+      runtime.rateWindowStartMs = now;
+      runtime.rateCount = 0;
+    }
+    runtime.rateCount += 1;
+    if (runtime.rateCount > MAX_INPUT_RATE_PER_SEC) {
+      return;
+    }
+
+    if (typeof payload !== 'object' || payload === null) {
+      return;
+    }
+
+    const raw = payload as Record<string, unknown>;
+    const seq = typeof raw.seq === 'number' && Number.isFinite(raw.seq) ? Math.max(0, Math.floor(raw.seq)) : runtime.latestInput.seq;
+    const rawSteer = typeof raw.steer === 'number' && Number.isFinite(raw.steer) ? raw.steer : 0;
+    const steer: -1 | 0 | 1 = rawSteer < -0.5 ? -1 : rawSteer > 0.5 ? 1 : 0;
+
+    runtime.latestInput = {
+      seq,
+      throttle: Boolean(raw.throttle),
+      brake: Boolean(raw.brake),
+      steer,
+      boost: Boolean(raw.boost)
+    };
+  }
+
+  private handleReadyMessage(client: Client): void {
+    if (this.state.phase !== 'waiting') {
+      return;
+    }
+
+    const vehicle = this.state.vehicles.get(client.sessionId);
+    if (!vehicle) {
+      return;
+    }
+
+    vehicle.isReady = !vehicle.isReady;
+
+    const humanVehicles: VehicleSchema[] = [];
+    this.state.vehicles.forEach((v) => {
+      if (!v.isBot) {
+        humanVehicles.push(v);
+      }
+    });
+
+    const allHumansReady =
+      humanVehicles.length > 0 && humanVehicles.every((v) => v.isReady);
+
+    if (allHumansReady) {
+      if (this.state.vehicles.size < 2) {
+        this.fillWithBots(4);
+      }
+      this.startCountdown();
+    }
+  }
+
+  private handleRematchMessage(_client: Client): void {
+    if (this.state.phase !== 'finished') {
+      return;
+    }
+
+    this.resetForRematch();
+  }
+
+  private fillWithBots(targetTotal: number): void {
+    const clampedTarget = Math.min(this.maxClients, targetTotal);
+    while (this.state.vehicles.size < clampedTarget) {
+      const botIndex = this.botCounter;
+      this.botCounter += 1;
+      const botId = `bot-${botIndex + 1}`;
+      const spawnIndex = this.state.vehicles.size % this.track.spawnPoints.length;
+      const spawn = this.track.spawnPoints[spawnIndex];
+
+      const bot = new VehicleSchema();
+      bot.sessionId = botId;
+      bot.displayName = BOT_NAMES[botIndex % BOT_NAMES.length];
+      bot.x = spawn.x;
+      bot.y = spawn.y;
+      bot.angle = spawn.angle;
+      bot.speed = 0;
+      bot.lap = 1;
+      bot.checkpointIndex = 0;
+      bot.boostFuel = 100;
+      bot.isBot = true;
+      bot.isReady = true;
+      bot.finished = false;
+      bot.finishTimeMs = 0;
+      bot.vehicleColor = BOT_COLORS[botIndex % BOT_COLORS.length];
+
+      this.state.vehicles.set(botId, bot);
+      this.bots.set(botId, {
+        waypointIndex: 1,
+        laneOffset: ((botIndex % 3) - 1) * 22,
+        lapStartMs: 0,
+        bestLapMs: null
+      });
+    }
+  }
+
+  private startCountdown(): void {
+    if (this.state.phase !== 'waiting') {
+      return;
+    }
+
+    this.clearTimers();
+    void this.lock();
+    this.state.phase = 'countdown';
+    this.state.countdown = COUNTDOWN_SECONDS;
+    this.broadcast('countdown', { countdown: this.state.countdown });
+
+    this.countdownTimer = setInterval(() => {
+      this.state.countdown -= 1;
+      if (this.state.countdown > 0) {
+        this.broadcast('countdown', { countdown: this.state.countdown });
+        return;
+      }
+
+      if (this.countdownTimer) {
+        clearInterval(this.countdownTimer);
+        this.countdownTimer = null;
+      }
+
+      this.state.phase = 'racing';
+      this.state.elapsedMs = 0;
+      this.raceStartedAt = new Date();
+      const now = Date.now();
+      this.players.forEach((p) => {
+        p.lapStartMs = now;
+        p.bestLapMs = null;
+      });
+      this.bots.forEach((b) => {
+        b.lapStartMs = now;
+        b.bestLapMs = null;
+      });
+
+      this.broadcast('race_start', { startedAt: now });
+    }, 1000);
+  }
+
+  private resetForRematch(): void {
+    this.clearTimers();
+    void this.unlock();
+
+    let index = 0;
+    this.state.vehicles.forEach((vehicle) => {
+      const spawn = this.track.spawnPoints[index % this.track.spawnPoints.length];
+      index += 1;
+
+      vehicle.x = spawn.x;
+      vehicle.y = spawn.y;
+      vehicle.angle = spawn.angle;
+      vehicle.speed = 0;
+      vehicle.lap = 1;
+      vehicle.checkpointIndex = 0;
+      vehicle.boostFuel = 100;
+      vehicle.finished = false;
+      vehicle.finishTimeMs = 0;
+      vehicle.isReady = vehicle.isBot;
+      vehicle.lastProcessedSeq = 0;
+
+      const player = this.players.get(vehicle.sessionId);
+      if (player) {
+        player.latestInput = { seq: 0, throttle: false, brake: false, steer: 0, boost: false };
+        player.bestLapMs = null;
+      }
+
+      const bot = this.bots.get(vehicle.sessionId);
+      if (bot) {
+        bot.waypointIndex = 1;
+        bot.bestLapMs = null;
+      }
+    });
+
+    this.state.phase = 'waiting';
+    this.state.countdown = 0;
+    this.state.elapsedMs = 0;
+    this.startCountdown();
+  }
+
+  private updateSimulation(deltaTimeMs: number): void {
+    if (this.state.phase !== 'racing') {
+      return;
+    }
+
+    const dt = Math.min(deltaTimeMs, 100) / 1000;
+    this.state.elapsedMs += deltaTimeMs;
+
+    this.state.vehicles.forEach((vehicle) => {
+      if (vehicle.finished) {
+        return;
+      }
+
+      let input: PlayerInput;
+      if (vehicle.isBot) {
+        input = this.computeBotInput(vehicle);
+      } else {
+        const runtime = this.players.get(vehicle.sessionId);
+        input = runtime
+          ? runtime.latestInput
+          : { seq: 0, throttle: false, brake: false, steer: 0, boost: false };
+        vehicle.lastProcessedSeq = input.seq;
+      }
+
+      this.stepVehiclePhysics(vehicle, input, dt);
+      this.onAfterVehicleStep(vehicle, dt);
+
+      vehicle.x = Math.max(24, Math.min(this.track.worldWidth - 24, vehicle.x));
+      vehicle.y = Math.max(24, Math.min(this.track.worldHeight - 24, vehicle.y));
+
+      this.checkCheckpoints(vehicle);
+    });
+
+    this.checkRaceCompletion();
+  }
+
+  protected isOnTrack(x: number, y: number): boolean {
+    const waypoints = this.track.waypoints;
+    if (waypoints.length < 2) {
+      return true;
+    }
+
+    const halfRoad = this.track.roadWidth / 2;
+    const halfRoadSq = halfRoad * halfRoad;
+    const pos = { x, y };
+
+    for (let i = 0; i < waypoints.length; i++) {
+      const a = waypoints[i];
+      const b = waypoints[(i + 1) % waypoints.length];
+      if (pointToSegmentDistSq(pos, a, b) <= halfRoadSq) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  protected stepVehiclePhysics(vehicle: VehicleSchema, input: PlayerInput, dt: number): void {
+    const phys = this.physics;
+    const onTrack = this.isOnTrack(vehicle.x, vehicle.y);
+    const surfaceMult = onTrack ? 1 : phys.offTrackMultiplier;
+
+    const isBoosting = input.boost && input.throttle && vehicle.boostFuel > 0;
+    if (isBoosting) {
+      vehicle.boostFuel = Math.max(0, vehicle.boostFuel - phys.boostDrainPerSec * dt);
+    } else {
+      vehicle.boostFuel = Math.min(100, vehicle.boostFuel + phys.boostRegenPerSec * dt);
+    }
+
+    const boostMult = isBoosting ? phys.boostMultiplier : 1;
+    const effectiveMaxSpeed = phys.maxSpeed * surfaceMult * boostMult;
+
+    if (input.throttle) {
+      vehicle.speed += phys.acceleration * boostMult * dt;
+    } else if (input.brake) {
+      if (vehicle.speed > 0) {
+        vehicle.speed -= phys.brakeDeceleration * dt;
+      } else {
+        vehicle.speed -= phys.acceleration * 0.6 * dt;
+      }
+    } else {
+      if (vehicle.speed > 0) {
+        vehicle.speed = Math.max(0, vehicle.speed - phys.friction * dt);
+      } else if (vehicle.speed < 0) {
+        vehicle.speed = Math.min(0, vehicle.speed + phys.friction * dt);
+      }
+    }
+
+    if (!onTrack && vehicle.speed > effectiveMaxSpeed) {
+      vehicle.speed = Math.max(effectiveMaxSpeed, vehicle.speed - phys.friction * 2.2 * dt);
+    }
+
+    vehicle.speed = Math.max(-phys.reverseMaxSpeed, Math.min(effectiveMaxSpeed, vehicle.speed));
+
+    const speedRatio = Math.min(1, Math.abs(vehicle.speed) / 90);
+    const turnDir = vehicle.speed >= 0 ? 1 : -1;
+    vehicle.angle = normalizeAngle(
+      vehicle.angle + input.steer * phys.turnRateRad * speedRatio * turnDir * dt
+    );
+
+    vehicle.x += Math.cos(vehicle.angle) * vehicle.speed * dt;
+    vehicle.y += Math.sin(vehicle.angle) * vehicle.speed * dt;
+  }
+
+  protected onAfterVehicleStep(_vehicle: VehicleSchema, _dt: number): void {
+    // Hook for subclasses (boost pads, nitro pickups, obstacles).
+  }
+
+  private computeBotInput(vehicle: VehicleSchema): PlayerInput {
+    const bot = this.bots.get(vehicle.sessionId);
+    const waypoints = this.track.waypoints;
+    if (!bot || waypoints.length === 0) {
+      return { seq: 0, throttle: true, brake: false, steer: 0, boost: false };
+    }
+
+    const wp = waypoints[bot.waypointIndex % waypoints.length];
+    const targetX = wp.x + bot.laneOffset;
+    const targetY = wp.y + bot.laneOffset;
+    const dx = targetX - vehicle.x;
+    const dy = targetY - vehicle.y;
+    const distSq = dx * dx + dy * dy;
+
+    if (distSq < 95 * 95) {
+      bot.waypointIndex = (bot.waypointIndex + 1) % waypoints.length;
+    }
+
+    const targetAngle = Math.atan2(dy, dx);
+    const diff = normalizeAngle(targetAngle - vehicle.angle);
+    const steer: -1 | 0 | 1 = diff < -0.12 ? -1 : diff > 0.12 ? 1 : 0;
+    const shouldBrake = Math.abs(diff) > 1.25 && vehicle.speed > this.physics.maxSpeed * 0.65;
+    const shouldBoost = Math.abs(diff) < 0.25 && vehicle.boostFuel > 40;
+
+    return {
+      seq: 0,
+      throttle: !shouldBrake,
+      brake: shouldBrake,
+      steer,
+      boost: shouldBoost
+    };
+  }
+
+  private checkCheckpoints(vehicle: VehicleSchema): void {
+    const checkpoints = this.track.checkpoints;
+    if (checkpoints.length === 0) {
+      return;
+    }
+
+    const cp = checkpoints[vehicle.checkpointIndex];
+    if (!cp) {
+      return;
+    }
+
+    const margin = 24;
+    const insideX = Math.abs(vehicle.x - cp.x) <= cp.width / 2 + margin;
+    const insideY = Math.abs(vehicle.y - cp.y) <= cp.height / 2 + margin;
+
+    if (!insideX || !insideY) {
+      return;
+    }
+
+    vehicle.checkpointIndex += 1;
+    if (vehicle.checkpointIndex < checkpoints.length) {
+      return;
+    }
+
+    vehicle.checkpointIndex = 0;
+    const now = Date.now();
+    const player = this.players.get(vehicle.sessionId);
+    const bot = this.bots.get(vehicle.sessionId);
+
+    let lapTimeMs = 0;
+    if (player) {
+      lapTimeMs = now - player.lapStartMs;
+      player.lapStartMs = now;
+      if (player.bestLapMs === null || lapTimeMs < player.bestLapMs) {
+        player.bestLapMs = lapTimeMs;
+      }
+    } else if (bot) {
+      lapTimeMs = now - bot.lapStartMs;
+      bot.lapStartMs = now;
+      if (bot.bestLapMs === null || lapTimeMs < bot.bestLapMs) {
+        bot.bestLapMs = lapTimeMs;
+      }
+    }
+
+    this.broadcast('lap_completed', {
+      sessionId: vehicle.sessionId,
+      lap: vehicle.lap,
+      lapTimeMs
+    });
+
+    if (vehicle.lap >= LAPS_TO_WIN) {
+      vehicle.finished = true;
+      vehicle.finishTimeMs = Math.round(this.state.elapsedMs);
+    } else {
+      vehicle.lap += 1;
+    }
+  }
+
+  private checkRaceCompletion(): void {
+    let humanCount = 0;
+    let humansFinished = 0;
+
+    this.state.vehicles.forEach((v) => {
+      if (!v.isBot) {
+        humanCount += 1;
+        if (v.finished) {
+          humansFinished += 1;
+        }
+      }
+    });
+
+    if (humanCount === 0 || humansFinished < humanCount) {
+      return;
+    }
+
+    this.state.phase = 'finished';
+
+    const allVehicles: VehicleSchema[] = [];
+    this.state.vehicles.forEach((v) => allVehicles.push(v));
+
+    allVehicles.sort((a, b) => {
+      if (a.finished && b.finished) {
+        return a.finishTimeMs - b.finishTimeMs;
+      }
+      if (a.finished) return -1;
+      if (b.finished) return 1;
+      if (a.lap !== b.lap) return b.lap - a.lap;
+      return b.checkpointIndex - a.checkpointIndex;
+    });
+
+    const results: MatchResultPayload[] = allVehicles.map((v, idx) => {
+      const player = this.players.get(v.sessionId);
+      const bot = this.bots.get(v.sessionId);
+      return {
+        sessionId: v.sessionId,
+        userId: player?.userId ?? null,
+        displayName: v.displayName,
+        placement: idx + 1,
+        finishTimeMs: v.finished ? v.finishTimeMs : Math.round(this.state.elapsedMs),
+        bestLapMs: player?.bestLapMs ?? bot?.bestLapMs ?? null,
+        isBot: v.isBot
+      };
+    });
+
+    this.broadcast('race_finished', {
+      phase: 'finished',
+      results
+    });
+
+    void recordMatchResults({
+      gameSlug: this.gameSlug,
+      roomCode: this.state.roomCode,
+      startedAt: this.raceStartedAt ?? new Date(),
+      endedAt: new Date(),
+      results
+    });
+  }
+}
