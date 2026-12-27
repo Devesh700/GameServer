@@ -9,14 +9,11 @@ export interface CarMesh3D {
   exhaustFlames: THREE.Mesh[];
   flameMat: THREE.MeshStandardMaterial;
   taillightMat: THREE.MeshStandardMaterial;
-  taillightHalos: THREE.Mesh[];
   nameplate: THREE.Sprite;
   dispose: () => void;
 }
 
 let cachedShadowTex: THREE.CanvasTexture | null = null;
-let cachedConeTex: THREE.CanvasTexture | null = null;
-let cachedHaloTex: THREE.CanvasTexture | null = null;
 
 function getShadowTexture(): THREE.CanvasTexture {
   if (cachedShadowTex) return cachedShadowTex;
@@ -26,56 +23,14 @@ function getShadowTexture(): THREE.CanvasTexture {
   const ctx = canvas.getContext('2d');
   if (ctx) {
     const grad = ctx.createRadialGradient(64, 64, 12, 64, 64, 60);
-    grad.addColorStop(0, 'rgba(0, 0, 0, 0.72)');
-    grad.addColorStop(0.6, 'rgba(0, 0, 0, 0.35)');
+    grad.addColorStop(0, 'rgba(0, 0, 0, 0.58)');
+    grad.addColorStop(0.6, 'rgba(0, 0, 0, 0.25)');
     grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, 128, 128);
   }
   cachedShadowTex = new THREE.CanvasTexture(canvas);
   return cachedShadowTex;
-}
-
-function getHeadlightConeTexture(): THREE.CanvasTexture {
-  if (cachedConeTex) return cachedConeTex;
-  const canvas = document.createElement('canvas');
-  canvas.width = 128;
-  canvas.height = 128;
-  const ctx = canvas.getContext('2d');
-  if (ctx) {
-    const grad = ctx.createLinearGradient(0, 64, 128, 64);
-    grad.addColorStop(0, 'rgba(254, 249, 195, 0.42)');
-    grad.addColorStop(0.5, 'rgba(254, 249, 195, 0.14)');
-    grad.addColorStop(1, 'rgba(254, 249, 195, 0)');
-    ctx.fillStyle = grad;
-    ctx.beginPath();
-    ctx.moveTo(0, 48);
-    ctx.lineTo(128, 8);
-    ctx.lineTo(128, 120);
-    ctx.lineTo(0, 80);
-    ctx.closePath();
-    ctx.fill();
-  }
-  cachedConeTex = new THREE.CanvasTexture(canvas);
-  return cachedConeTex;
-}
-
-function getHaloTexture(): THREE.CanvasTexture {
-  if (cachedHaloTex) return cachedHaloTex;
-  const canvas = document.createElement('canvas');
-  canvas.width = 64;
-  canvas.height = 64;
-  const ctx = canvas.getContext('2d');
-  if (ctx) {
-    const grad = ctx.createRadialGradient(32, 32, 2, 32, 32, 30);
-    grad.addColorStop(0, 'rgba(255, 255, 255, 0.9)');
-    grad.addColorStop(0.4, 'rgba(255, 255, 255, 0.35)');
-    grad.addColorStop(1, 'rgba(255, 255, 255, 0)');
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, 64, 64);
-  }
-  cachedHaloTex = new THREE.CanvasTexture(canvas);
-  return cachedHaloTex;
 }
 
 function createNameplateTexture(
@@ -89,22 +44,22 @@ function createNameplateTexture(
   if (ctx) {
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     ctx.fillStyle = isLocal
-      ? 'rgba(15, 23, 42, 0.85)'
-      : 'rgba(15, 23, 42, 0.7)';
+      ? 'rgba(15, 23, 42, 0.82)'
+      : 'rgba(15, 23, 42, 0.65)';
     ctx.beginPath();
-    ctx.roundRect(16, 12, 224, 40, 12);
+    ctx.roundRect(16, 12, 224, 40, 10);
     ctx.fill();
 
-    ctx.strokeStyle = isLocal ? '#facc15' : '#475569';
-    ctx.lineWidth = 3;
+    ctx.strokeStyle = isLocal ? '#eab308' : '#64748b';
+    ctx.lineWidth = 2.5;
     ctx.stroke();
 
     ctx.font = isLocal
-      ? 'bold 22px system-ui, -apple-system, sans-serif'
-      : '600 20px system-ui, -apple-system, sans-serif';
+      ? 'bold 21px system-ui, -apple-system, sans-serif'
+      : '600 19px system-ui, -apple-system, sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillStyle = isLocal ? '#fde047' : '#e2e8f0';
+    ctx.fillStyle = isLocal ? '#fef08a' : '#f1f5f9';
     ctx.fillText(text.slice(0, 16), 128, 33);
   }
   const texture = new THREE.CanvasTexture(canvas);
@@ -118,7 +73,7 @@ function parseColor(hex: string): number {
 }
 
 /**
- * Builds a sleek 3D sports car oriented along +X (with +Y up).
+ * Builds a real-world metallic sports car oriented along +X (with +Y up).
  */
 export function createCarMesh3D(
   displayName: string,
@@ -131,55 +86,63 @@ export function createCarMesh3D(
 
   const bodyColor = parseColor(vehicleColor);
 
+  // Metallic automotive clearcoat paint
   const bodyMat = new THREE.MeshStandardMaterial({
     color: bodyColor,
-    metalness: 0.6,
-    roughness: 0.25
+    metalness: 0.78,
+    roughness: 0.2
   });
+  // Dark smoked glass cabin
   const cabinMat = new THREE.MeshStandardMaterial({
-    color: 0x0f172a,
-    metalness: 0.88,
-    roughness: 0.12
+    color: 0x0b0f17,
+    metalness: 0.9,
+    roughness: 0.1
   });
   const trimMat = new THREE.MeshStandardMaterial({
-    color: 0x1e293b,
-    metalness: 0.5,
-    roughness: 0.45
+    color: 0x1a1d22,
+    metalness: 0.45,
+    roughness: 0.5
   });
   const stripeMat = new THREE.MeshStandardMaterial({
-    color: 0xf8fafc,
+    color: 0xe2e8f0,
+    metalness: 0.3,
     roughness: 0.35
   });
+  // Matte rubber tires
   const wheelMat = new THREE.MeshStandardMaterial({
-    color: 0x090d16,
-    roughness: 0.85
+    color: 0x161719,
+    roughness: 0.9,
+    metalness: 0.05
   });
+  // Alloy rims
   const rimMat = new THREE.MeshStandardMaterial({
-    color: 0x94a3b8,
-    metalness: 0.8,
-    roughness: 0.25
+    color: 0xb0b7c0,
+    metalness: 0.85,
+    roughness: 0.22
   });
   const headlightMat = new THREE.MeshStandardMaterial({
-    color: 0xfef9c3,
-    emissive: 0xfef08a,
-    emissiveIntensity: 1.9
+    color: 0xfffbeb,
+    emissive: 0xfef3c7,
+    emissiveIntensity: 0.95,
+    roughness: 0.2
   });
   const taillightMat = new THREE.MeshStandardMaterial({
-    color: 0xef4444,
+    color: 0x991b1b,
     emissive: 0xdc2626,
-    emissiveIntensity: 0.9
+    emissiveIntensity: 0.7,
+    roughness: 0.25
   });
   const flameMat = new THREE.MeshStandardMaterial({
     color: 0xf97316,
     emissive: 0xf59e0b,
-    emissiveIntensity: 2.2,
+    emissiveIntensity: 1.6,
     transparent: true,
-    opacity: 0.9
+    opacity: 0.82
   });
 
   // Soft Ground Contact Shadow
   const shadowMesh = new THREE.Mesh(
-    new THREE.PlaneGeometry(52, 32),
+    new THREE.PlaneGeometry(50, 30),
     new THREE.MeshBasicMaterial({
       map: getShadowTexture(),
       transparent: true,
@@ -190,143 +153,91 @@ export function createCarMesh3D(
   shadowMesh.position.set(0, 0.12, 0);
   bodyPivot.add(shadowMesh);
 
-  // Subtle Headlight Light-Cone on the asphalt
-  const coneMesh = new THREE.Mesh(
-    new THREE.PlaneGeometry(95, 36),
-    new THREE.MeshBasicMaterial({
-      map: getHeadlightConeTexture(),
-      transparent: true,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false
-    })
-  );
-  coneMesh.rotation.x = -Math.PI / 2;
-  coneMesh.position.set(66, 0.15, 0);
-  bodyPivot.add(coneMesh);
-
   // Lower wedge chassis
   const lowerBody = new THREE.Mesh(
-    new THREE.BoxGeometry(38, 6.5, 20),
+    new THREE.BoxGeometry(38, 6.2, 20),
     bodyMat
   );
-  lowerBody.position.set(0, 5.5, 0);
+  lowerBody.position.set(0, 5.4, 0);
   bodyPivot.add(lowerBody);
 
-  // Sloped front nose
+  // Sloped front hood
   const frontNose = new THREE.Mesh(
-    new THREE.BoxGeometry(12, 4, 18),
+    new THREE.BoxGeometry(12, 3.8, 18.4),
     bodyMat
   );
-  frontNose.position.set(16, 4.5, 0);
+  frontNose.position.set(16, 4.4, 0);
   frontNose.rotation.z = -0.18;
   bodyPivot.add(frontNose);
 
-  // Racing stripe
+  // Subtle racing stripe
   const stripe = new THREE.Mesh(
-    new THREE.BoxGeometry(36, 0.6, 4.2),
+    new THREE.BoxGeometry(35, 0.4, 3.6),
     stripeMat
   );
-  stripe.position.set(0, 8.9, 0);
+  stripe.position.set(0, 8.65, 0);
   bodyPivot.add(stripe);
 
-  // Tinted cabin
+  // Smoked glass cabin
   const cabin = new THREE.Mesh(
-    new THREE.BoxGeometry(17, 5.5, 14.5),
+    new THREE.BoxGeometry(17, 5.2, 14.5),
     cabinMat
   );
-  cabin.position.set(-2, 10.8, 0);
+  cabin.position.set(-2, 10.6, 0);
   bodyPivot.add(cabin);
 
-  // Rear wing + twin struts
+  // Carbon rear wing + twin struts
   const wing = new THREE.Mesh(
-    new THREE.BoxGeometry(5, 1.4, 21),
+    new THREE.BoxGeometry(4.8, 1.2, 20.5),
     trimMat
   );
-  wing.position.set(-18, 12.2, 0);
+  wing.position.set(-18, 12, 0);
   bodyPivot.add(wing);
 
   for (const zOffset of [-6, 6]) {
     const strut = new THREE.Mesh(
-      new THREE.BoxGeometry(2, 4, 1.4),
+      new THREE.BoxGeometry(1.8, 3.8, 1.2),
       trimMat
     );
-    strut.position.set(-17.5, 10, zOffset);
+    strut.position.set(-17.5, 9.8, zOffset);
     bodyPivot.add(strut);
   }
 
-  // Headlights, Taillights & Additive Glow Halos
-  const haloTex = getHaloTexture();
-  const headlightHaloMat = new THREE.MeshBasicMaterial({
-    color: 0xfef08a,
-    map: haloTex,
-    transparent: true,
-    opacity: 0.55,
-    blending: THREE.AdditiveBlending,
-    depthWrite: false,
-    side: THREE.DoubleSide
-  });
-  const taillightHaloMat = new THREE.MeshBasicMaterial({
-    color: 0xef4444,
-    map: haloTex,
-    transparent: true,
-    opacity: 0.45,
-    blending: THREE.AdditiveBlending,
-    depthWrite: false,
-    side: THREE.DoubleSide
-  });
-
-  const taillightHalos: THREE.Mesh[] = [];
+  // Realistic Headlights & Taillights (no cartoon neon orbs)
   for (const zOffset of [-6.5, 6.5]) {
     const hl = new THREE.Mesh(
-      new THREE.BoxGeometry(1.5, 2, 3.8),
+      new THREE.BoxGeometry(1.2, 1.8, 3.6),
       headlightMat
     );
-    hl.position.set(19.5, 5.5, zOffset);
+    hl.position.set(19.4, 5.4, zOffset);
     bodyPivot.add(hl);
 
-    const hlHalo = new THREE.Mesh(
-      new THREE.PlaneGeometry(8, 8),
-      headlightHaloMat
-    );
-    hlHalo.rotation.y = Math.PI / 2;
-    hlHalo.position.set(20.6, 5.5, zOffset);
-    bodyPivot.add(hlHalo);
-
     const tl = new THREE.Mesh(
-      new THREE.BoxGeometry(1.5, 2, 4.2),
+      new THREE.BoxGeometry(1.2, 1.8, 4.0),
       taillightMat
     );
-    tl.position.set(-19.2, 6.2, zOffset);
+    tl.position.set(-19.1, 6.0, zOffset);
     bodyPivot.add(tl);
-
-    const tlHalo = new THREE.Mesh(
-      new THREE.PlaneGeometry(9, 9),
-      taillightHaloMat
-    );
-    tlHalo.rotation.y = -Math.PI / 2;
-    tlHalo.position.set(-20.4, 6.2, zOffset);
-    bodyPivot.add(tlHalo);
-    taillightHalos.push(tlHalo);
   }
 
-  // Dual Nitro Exhaust Flames
+  // Dual Exhaust Flames (visible only during boost/mini-turbo)
   const exhaustFlames: THREE.Mesh[] = [];
   for (const zOffset of [-4.5, 4.5]) {
     const flame = new THREE.Mesh(
-      new THREE.ConeGeometry(2.2, 14, 8),
+      new THREE.ConeGeometry(1.8, 11, 8),
       flameMat
     );
     flame.rotation.z = Math.PI / 2;
-    flame.position.set(-26, 4.5, zOffset);
+    flame.position.set(-25, 4.4, zOffset);
     flame.visible = false;
     bodyPivot.add(flame);
     exhaustFlames.push(flame);
   }
 
-  // 4 Spinning Wheels
+  // 4 Spinning Wheels with Alloy Rims
   const wheels: THREE.Mesh[] = [];
-  const wheelGeo = new THREE.CylinderGeometry(4.2, 4.2, 3.4, 14);
-  const rimGeo = new THREE.CylinderGeometry(2.2, 2.2, 3.6, 8);
+  const wheelGeo = new THREE.CylinderGeometry(4.2, 4.2, 3.4, 16);
+  const rimGeo = new THREE.CylinderGeometry(2.3, 2.3, 3.6, 10);
 
   const makeWheel = () => {
     const w = new THREE.Mesh(wheelGeo, wheelMat);
@@ -355,7 +266,7 @@ export function createCarMesh3D(
   rearRight.position.set(-12, 4.2, 10.5);
   bodyPivot.add(rearRight);
 
-  // Floating Nameplate (on root, unaffected by bodyPivot slip angle)
+  // Floating Nameplate
   const labelText = isLocal ? `${displayName} (You)` : displayName;
   const spriteTex = createNameplateTexture(labelText, isLocal);
   const spriteMat = new THREE.SpriteMaterial({
@@ -364,8 +275,8 @@ export function createCarMesh3D(
     depthTest: false
   });
   const nameplate = new THREE.Sprite(spriteMat);
-  nameplate.scale.set(42, 10.5, 1);
-  nameplate.position.set(0, 24, 0);
+  nameplate.scale.set(40, 10, 1);
+  nameplate.position.set(0, 23, 0);
   root.add(nameplate);
 
   const dispose = () => {
@@ -392,7 +303,6 @@ export function createCarMesh3D(
     exhaustFlames,
     flameMat,
     taillightMat,
-    taillightHalos,
     nameplate,
     dispose
   };

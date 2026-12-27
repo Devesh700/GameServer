@@ -4,8 +4,6 @@ import type { TrackConfig } from '@gamehub/shared';
 export interface BoostPadVisual {
   group: THREE.Group;
   chevron: THREE.Mesh;
-  ring: THREE.Mesh;
-  halo: THREE.Mesh;
 }
 
 export interface Track3DAssets {
@@ -16,6 +14,7 @@ export interface Track3DAssets {
 
 let cachedAsphaltAlbedo: THREE.CanvasTexture | null = null;
 let cachedAsphaltRoughness: THREE.CanvasTexture | null = null;
+let cachedGrassAlbedo: THREE.CanvasTexture | null = null;
 
 function getAsphaltTextures(): {
   map: THREE.CanvasTexture;
@@ -37,26 +36,32 @@ function getAsphaltTextures(): {
   const rCtx = roughCanvas.getContext('2d');
 
   if (aCtx && rCtx) {
-    aCtx.fillStyle = '#1b2434';
+    // Weathered charcoal tarmac base (#2b2e33)
+    aCtx.fillStyle = '#2b2e33';
     aCtx.fillRect(0, 0, size, size);
-    rCtx.fillStyle = '#b8b8b8';
+    rCtx.fillStyle = '#c8c8c8';
     rCtx.fillRect(0, 0, size, size);
 
-    // Deterministic micro-grain aggregate
+    // Subtle longitudinal tire-wear tracks
+    aCtx.fillStyle = 'rgba(22, 24, 28, 0.28)';
+    aCtx.fillRect(0, 52, size, 34);
+    aCtx.fillRect(0, 170, size, 34);
+
+    // Deterministic mineral aggregate grain
     let seed = 1337;
     const rand = () => {
       seed = (seed * 16807) % 2147483647;
       return (seed - 1) / 2147483646;
     };
 
-    for (let i = 0; i < 4200; i++) {
+    for (let i = 0; i < 4500; i++) {
       const x = Math.floor(rand() * size);
       const y = Math.floor(rand() * size);
-      const v = Math.floor(20 + rand() * 34);
-      aCtx.fillStyle = `rgb(${v},${v + 6},${v + 16})`;
+      const v = Math.floor(34 + rand() * 26);
+      aCtx.fillStyle = `rgb(${v},${v + 2},${v + 4})`;
       aCtx.fillRect(x, y, 2, 2);
 
-      const rv = Math.floor(145 + rand() * 95);
+      const rv = Math.floor(155 + rand() * 85);
       rCtx.fillStyle = `rgb(${rv},${rv},${rv})`;
       rCtx.fillRect(x, y, 2, 2);
     }
@@ -65,16 +70,48 @@ function getAsphaltTextures(): {
   const map = new THREE.CanvasTexture(albedoCanvas);
   map.wrapS = THREE.RepeatWrapping;
   map.wrapT = THREE.RepeatWrapping;
-  map.repeat.set(8, 2);
+  map.repeat.set(6, 2);
 
   const roughnessMap = new THREE.CanvasTexture(roughCanvas);
   roughnessMap.wrapS = THREE.RepeatWrapping;
   roughnessMap.wrapT = THREE.RepeatWrapping;
-  roughnessMap.repeat.set(8, 2);
+  roughnessMap.repeat.set(6, 2);
 
   cachedAsphaltAlbedo = map;
   cachedAsphaltRoughness = roughnessMap;
   return { map, roughnessMap };
+}
+
+function getGrassTexture(): THREE.CanvasTexture {
+  if (cachedGrassAlbedo) return cachedGrassAlbedo;
+  const size = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    ctx.fillStyle = '#3b4935';
+    ctx.fillRect(0, 0, size, size);
+
+    let seed = 4242;
+    const rand = () => {
+      seed = (seed * 16807) % 2147483647;
+      return (seed - 1) / 2147483646;
+    };
+    for (let i = 0; i < 3600; i++) {
+      const x = Math.floor(rand() * size);
+      const y = Math.floor(rand() * size);
+      const g = Math.floor(58 + rand() * 22);
+      ctx.fillStyle = `rgb(${Math.floor(g * 0.78)},${g},${Math.floor(g * 0.7)})`;
+      ctx.fillRect(x, y, 2, 2);
+    }
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(28, 28);
+  cachedGrassAlbedo = tex;
+  return tex;
 }
 
 export function buildTrack3D(track: TrackConfig): Track3DAssets {
@@ -82,13 +119,14 @@ export function buildTrack3D(track: TrackConfig): Track3DAssets {
   const { worldWidth, worldHeight, roadWidth, waypoints, checkpoints, boostPads } =
     track;
   const { map: asphaltMap, roughnessMap: asphaltRough } = getAsphaltTextures();
+  const grassMap = getGrassTexture();
 
-  // 1. Ground / Off-track terrain
-  const groundGeo = new THREE.PlaneGeometry(worldWidth + 1800, worldHeight + 1800);
+  // 1. Natural Olive Grass Terrain
+  const groundGeo = new THREE.PlaneGeometry(worldWidth + 2400, worldHeight + 2400);
   const groundMat = new THREE.MeshStandardMaterial({
-    color: 0x0c1b12,
-    roughness: 0.95,
-    metalness: 0.05
+    map: grassMap,
+    roughness: 0.94,
+    metalness: 0.02
   });
   const ground = new THREE.Mesh(groundGeo, groundMat);
   ground.rotation.x = -Math.PI / 2;
@@ -96,77 +134,67 @@ export function buildTrack3D(track: TrackConfig): Track3DAssets {
   ground.receiveShadow = true;
   group.add(ground);
 
-  // Subtle turf grid
-  const gridHelper = new THREE.GridHelper(
-    Math.max(worldWidth, worldHeight),
-    24,
-    0x1b3b24,
-    0x132a1b
-  );
-  gridHelper.position.set(worldWidth / 2, 0.015, worldHeight / 2);
-  group.add(gridHelper);
-
-  // 2. Hard outer boundary barrier
-  const barrierMat = new THREE.MeshStandardMaterial({
-    color: 0x334155,
-    roughness: 0.5,
-    metalness: 0.6
+  // 2. Concrete Jersey Barriers around outer perimeter
+  const jerseyMat = new THREE.MeshStandardMaterial({
+    color: 0x888c91,
+    roughness: 0.85,
+    metalness: 0.05
   });
-  const stripeMat = new THREE.MeshStandardMaterial({
-    color: 0xef4444,
-    emissive: 0x7f1d1d,
-    emissiveIntensity: 0.45,
-    roughness: 0.4
+  const jerseyCapMat = new THREE.MeshStandardMaterial({
+    color: 0x70747a,
+    roughness: 0.88
   });
 
-  const wallThickness = 14;
-  const wallHeight = 14;
+  const wallThickness = 12;
+  const wallHeight = 11;
   const walls: Array<{ x: number; z: number; w: number; d: number }> = [
-    { x: worldWidth / 2, z: 7, w: worldWidth, d: wallThickness },
-    { x: worldWidth / 2, z: worldHeight - 7, w: worldWidth, d: wallThickness },
-    { x: 7, z: worldHeight / 2, w: wallThickness, d: worldHeight },
-    { x: worldWidth - 7, z: worldHeight / 2, w: wallThickness, d: worldHeight }
+    { x: worldWidth / 2, z: 6, w: worldWidth, d: wallThickness },
+    { x: worldWidth / 2, z: worldHeight - 6, w: worldWidth, d: wallThickness },
+    { x: 6, z: worldHeight / 2, w: wallThickness, d: worldHeight },
+    { x: worldWidth - 6, z: worldHeight / 2, w: wallThickness, d: worldHeight }
   ];
 
   for (const w of walls) {
     const wall = new THREE.Mesh(
       new THREE.BoxGeometry(w.w, wallHeight, w.d),
-      barrierMat
+      jerseyMat
     );
     wall.position.set(w.x, wallHeight / 2, w.z);
     group.add(wall);
 
-    const rail = new THREE.Mesh(
-      new THREE.BoxGeometry(w.w, 3, w.d + 2),
-      stripeMat
+    const cap = new THREE.Mesh(
+      new THREE.BoxGeometry(w.w, 2.5, w.d * 0.65),
+      jerseyCapMat
     );
-    rail.position.set(w.x, wallHeight - 2, w.z);
-    group.add(rail);
+    cap.position.set(w.x, wallHeight + 1.2, w.z);
+    group.add(cap);
   }
 
-  // 3. Road Curbs, Asphalt Road (textured), and Instanced Dashed Markings
-  const curbMat = new THREE.MeshStandardMaterial({
-    color: 0x475569,
-    roughness: 0.85,
-    metalness: 0.1
+  // 3. Gravel Shoulders, Weathered Curbs, Charcoal Tarmac & Muted Lane Markings
+  const gravelMat = new THREE.MeshStandardMaterial({
+    color: 0x5c5449,
+    roughness: 0.96,
+    metalness: 0.02
   });
   const asphaltMat = new THREE.MeshStandardMaterial({
     color: 0xffffff,
     map: asphaltMap,
     roughnessMap: asphaltRough,
-    roughness: 0.72,
-    metalness: 0.18
+    roughness: 0.78,
+    metalness: 0.08
   });
   const redCurbMat = new THREE.MeshStandardMaterial({
-    color: 0xdc2626,
-    roughness: 0.6
+    color: 0x9e3535,
+    roughness: 0.82
   });
   const whiteCurbMat = new THREE.MeshStandardMaterial({
-    color: 0xf8fafc,
-    roughness: 0.6
+    color: 0xc8c8c8,
+    roughness: 0.82
   });
 
-  const curbWidth = roadWidth + 24;
+  const gravelWidth = roadWidth + 56;
+  const gravelRadius = gravelWidth / 2;
+  const curbWidth = roadWidth + 20;
   const curbRadius = curbWidth / 2;
   const roadRadius = roadWidth / 2;
 
@@ -184,31 +212,43 @@ export function buildTrack3D(track: TrackConfig): Track3DAssets {
     const midZ = (a.y + b.y) / 2;
     const segAngle = Math.atan2(dz, dx);
 
+    // Gravel shoulder
+    const gravelSeg = new THREE.Mesh(
+      new THREE.PlaneGeometry(len, gravelWidth),
+      gravelMat
+    );
+    gravelSeg.rotation.x = -Math.PI / 2;
+    gravelSeg.rotation.z = -segAngle;
+    gravelSeg.position.set(midX, 0.015, midZ);
+    group.add(gravelSeg);
+
+    const gravelDisc = new THREE.Mesh(
+      new THREE.CircleGeometry(gravelRadius, 24),
+      gravelMat
+    );
+    gravelDisc.rotation.x = -Math.PI / 2;
+    gravelDisc.position.set(a.x, 0.014, a.y);
+    group.add(gravelDisc);
+
+    // Weathered curb base
     const curbSeg = new THREE.Mesh(
       new THREE.PlaneGeometry(len, curbWidth),
-      curbMat
+      whiteCurbMat
     );
     curbSeg.rotation.x = -Math.PI / 2;
     curbSeg.rotation.z = -segAngle;
     curbSeg.position.set(midX, 0.03, midZ);
     group.add(curbSeg);
 
-    const curbDisc = new THREE.Mesh(
-      new THREE.CircleGeometry(curbRadius, 24),
-      curbMat
-    );
-    curbDisc.rotation.x = -Math.PI / 2;
-    curbDisc.position.set(a.x, 0.028, a.y);
-    group.add(curbDisc);
-
     const cornerRing = new THREE.Mesh(
-      new THREE.RingGeometry(roadRadius + 2, curbRadius - 1, 24),
+      new THREE.RingGeometry(roadRadius + 1, curbRadius, 24),
       i % 2 === 0 ? redCurbMat : whiteCurbMat
     );
     cornerRing.rotation.x = -Math.PI / 2;
-    cornerRing.position.set(a.x, 0.045, a.y);
+    cornerRing.position.set(a.x, 0.04, a.y);
     group.add(cornerRing);
 
+    // Charcoal tarmac road
     const roadSeg = new THREE.Mesh(
       new THREE.PlaneGeometry(len, roadWidth),
       asphaltMat
@@ -228,9 +268,9 @@ export function buildTrack3D(track: TrackConfig): Track3DAssets {
     roadDisc.receiveShadow = true;
     group.add(roadDisc);
 
-    // Collect dashed center line transforms for InstancedMesh
+    // Dashed center line
     const dashLen = 22;
-    const gapLen = 22;
+    const gapLen = 24;
     const step = dashLen + gapLen;
     const ux = dx / len;
     const uz = dz / len;
@@ -244,12 +284,10 @@ export function buildTrack3D(track: TrackConfig): Track3DAssets {
   }
 
   if (dashTransforms.length > 0) {
-    const dashGeo = new THREE.PlaneGeometry(22, 4);
+    const dashGeo = new THREE.PlaneGeometry(22, 3.5);
     const dashMat = new THREE.MeshStandardMaterial({
-      color: 0x94a3b8,
-      emissive: 0x475569,
-      emissiveIntensity: 0.28,
-      roughness: 0.6
+      color: 0xb8bcc2,
+      roughness: 0.85
     });
     const dashInst = new THREE.InstancedMesh(
       dashGeo,
@@ -258,7 +296,7 @@ export function buildTrack3D(track: TrackConfig): Track3DAssets {
     );
     const dummy = new THREE.Object3D();
     dashTransforms.forEach((d, idx) => {
-      dummy.position.set(d.x, 0.08, d.z);
+      dummy.position.set(d.x, 0.078, d.z);
       dummy.rotation.set(-Math.PI / 2, 0, -d.angle);
       dummy.updateMatrix();
       dashInst.setMatrixAt(idx, dummy.matrix);
@@ -267,7 +305,7 @@ export function buildTrack3D(track: TrackConfig): Track3DAssets {
     group.add(dashInst);
   }
 
-  // 4. Glowing Start/Finish Arch & Checkered Line
+  // 4. Steel-Truss Start/Finish Gantry & Checkered Line
   if (checkpoints.length > 0) {
     const startCp = checkpoints[0];
     const cols = 2;
@@ -278,12 +316,12 @@ export function buildTrack3D(track: TrackConfig): Track3DAssets {
     const startZ = startCp.y - startCp.height / 2;
 
     const whiteMat = new THREE.MeshStandardMaterial({
-      color: 0xf8fafc,
-      roughness: 0.4
+      color: 0xd4d4d8,
+      roughness: 0.75
     });
     const darkMat = new THREE.MeshStandardMaterial({
-      color: 0x0f172a,
-      roughness: 0.5
+      color: 0x18181b,
+      roughness: 0.8
     });
 
     for (let r = 0; r < rows; r++) {
@@ -302,241 +340,163 @@ export function buildTrack3D(track: TrackConfig): Track3DAssets {
       }
     }
 
-    const archSpan = roadWidth + 32;
-    const archHeight = 68;
-    const pillarMat = new THREE.MeshStandardMaterial({
-      color: 0x1e293b,
-      metalness: 0.7,
-      roughness: 0.3
+    const archSpan = roadWidth + 36;
+    const archHeight = 66;
+    const steelMat = new THREE.MeshStandardMaterial({
+      color: 0x6c737d,
+      metalness: 0.72,
+      roughness: 0.38
     });
-    const glowMat = new THREE.MeshStandardMaterial({
-      color: 0x38bdf8,
-      emissive: 0x0284c7,
-      emissiveIntensity: 1.5
+    const bannerMat = new THREE.MeshStandardMaterial({
+      color: 0x272b30,
+      roughness: 0.65
     });
 
     const leftPillar = new THREE.Mesh(
-      new THREE.BoxGeometry(10, archHeight, 10),
-      pillarMat
+      new THREE.BoxGeometry(8, archHeight, 8),
+      steelMat
     );
     leftPillar.position.set(startCp.x, archHeight / 2, startCp.y - archSpan / 2);
     group.add(leftPillar);
 
     const rightPillar = new THREE.Mesh(
-      new THREE.BoxGeometry(10, archHeight, 10),
-      pillarMat
+      new THREE.BoxGeometry(8, archHeight, 8),
+      steelMat
     );
     rightPillar.position.set(startCp.x, archHeight / 2, startCp.y + archSpan / 2);
     group.add(rightPillar);
 
     const topBeam = new THREE.Mesh(
-      new THREE.BoxGeometry(14, 14, archSpan + 12),
-      pillarMat
+      new THREE.BoxGeometry(10, 12, archSpan + 10),
+      steelMat
     );
     topBeam.position.set(startCp.x, archHeight, startCp.y);
     group.add(topBeam);
 
-    const glowStrip = new THREE.Mesh(
-      new THREE.BoxGeometry(16, 4, archSpan + 6),
-      glowMat
+    const banner = new THREE.Mesh(
+      new THREE.BoxGeometry(11, 8, archSpan - 12),
+      bannerMat
     );
-    glowStrip.position.set(startCp.x, archHeight - 6, startCp.y);
-    group.add(glowStrip);
+    banner.position.set(startCp.x, archHeight - 2, startCp.y);
+    group.add(banner);
   }
 
-  // Checkpoint gate posts
-  const cpPostMat = new THREE.MeshStandardMaterial({
-    color: 0x38bdf8,
-    emissive: 0x0ea5e9,
-    emissiveIntensity: 0.9,
-    transparent: true,
-    opacity: 0.75
-  });
-  for (let i = 1; i < checkpoints.length; i++) {
-    const cp = checkpoints[i];
-    const isHorizontal = cp.width > cp.height;
-    const offset = isHorizontal ? cp.width / 2 : cp.height / 2;
-
-    const postA = new THREE.Mesh(
-      new THREE.CylinderGeometry(3, 3, 28, 10),
-      cpPostMat
-    );
-    const postB = new THREE.Mesh(
-      new THREE.CylinderGeometry(3, 3, 28, 10),
-      cpPostMat
-    );
-
-    if (isHorizontal) {
-      postA.position.set(cp.x - offset, 14, cp.y);
-      postB.position.set(cp.x + offset, 14, cp.y);
-    } else {
-      postA.position.set(cp.x, 14, cp.y - offset);
-      postB.position.set(cp.x, 14, cp.y + offset);
-    }
-    group.add(postA, postB);
-  }
-
-  // 5. Glowing 3D Boost Pads with Additive Halo
+  // 5. Realistic Painted Tarmac Boost Pads
   const boostPadVisuals: BoostPadVisual[] = [];
-  const ringMat = new THREE.MeshStandardMaterial({
-    color: 0x22d3ee,
-    emissive: 0x06b6d4,
-    emissiveIntensity: 1.6,
-    side: THREE.DoubleSide
-  });
-  const padBaseMat = new THREE.MeshStandardMaterial({
-    color: 0x083344,
-    emissive: 0x0e7490,
-    emissiveIntensity: 0.65,
-    transparent: true,
-    opacity: 0.85
+  const padPlateMat = new THREE.MeshStandardMaterial({
+    color: 0x3f434a,
+    roughness: 0.5,
+    metalness: 0.45
   });
   const chevronMat = new THREE.MeshStandardMaterial({
-    color: 0xfef08a,
-    emissive: 0xfacc15,
-    emissiveIntensity: 1.7
-  });
-  const haloMat = new THREE.MeshBasicMaterial({
-    color: 0x22d3ee,
-    transparent: true,
-    opacity: 0.25,
-    blending: THREE.AdditiveBlending,
-    depthWrite: false
+    color: 0xd97706,
+    emissive: 0x92400e,
+    emissiveIntensity: 0.35,
+    roughness: 0.4
   });
 
   for (const pad of boostPads) {
     const padGroup = new THREE.Group();
-    padGroup.position.set(pad.x, 0.09, pad.y);
+    padGroup.position.set(pad.x, 0.085, pad.y);
 
-    const base = new THREE.Mesh(
+    const plate = new THREE.Mesh(
       new THREE.CircleGeometry(pad.radius, 24),
-      padBaseMat
+      padPlateMat
     );
-    base.rotation.x = -Math.PI / 2;
-    padGroup.add(base);
-
-    const halo = new THREE.Mesh(
-      new THREE.CircleGeometry(pad.radius * 1.45, 24),
-      haloMat
-    );
-    halo.rotation.x = -Math.PI / 2;
-    halo.position.y = 0.01;
-    padGroup.add(halo);
-
-    const ring = new THREE.Mesh(
-      new THREE.RingGeometry(pad.radius - 5, pad.radius, 24),
-      ringMat
-    );
-    ring.rotation.x = -Math.PI / 2;
-    ring.position.y = 0.02;
-    padGroup.add(ring);
+    plate.rotation.x = -Math.PI / 2;
+    padGroup.add(plate);
 
     const chevron = new THREE.Mesh(
       new THREE.ConeGeometry(12, 22, 3),
       chevronMat
     );
     chevron.rotation.z = -Math.PI / 2;
-    chevron.scale.set(0.3, 1, 1);
-    chevron.position.y = 2.5;
+    chevron.scale.set(0.25, 1, 1);
+    chevron.position.y = 0.6;
     padGroup.add(chevron);
 
     group.add(padGroup);
-    boostPadVisuals.push({ group: padGroup, chevron, ring, halo });
+    boostPadVisuals.push({ group: padGroup, chevron });
   }
 
-  // 6. Instanced Roadside Light Pylons
-  const pylonPositions = [
-    { x: 350, z: 130 },
-    { x: 800, z: 130 },
-    { x: 1250, z: 130 },
-    { x: 1550, z: 450 },
-    { x: 1550, z: 850 },
-    { x: 1250, z: 1150 },
-    { x: 750, z: 1150 },
-    { x: 300, z: 1150 },
-    { x: 70, z: 800 },
-    { x: 70, z: 450 }
+  // 6. Instanced Realistic Trees (natural olive/forest canopies)
+  const treePositions = [
+    { x: 180, z: 120 },
+    { x: 520, z: 95 },
+    { x: 980, z: 105 },
+    { x: 1420, z: 110 },
+    { x: 1560, z: 320 },
+    { x: 1575, z: 680 },
+    { x: 1555, z: 1040 },
+    { x: 1320, z: 1165 },
+    { x: 820, z: 1170 },
+    { x: 340, z: 1165 },
+    { x: 85, z: 960 },
+    { x: 75, z: 580 },
+    { x: 90, z: 260 },
+    { x: 640, z: 620 },
+    { x: 920, z: 640 },
+    { x: 1100, z: 540 }
   ];
 
-  const poleInst = new THREE.InstancedMesh(
-    new THREE.CylinderGeometry(2.5, 3.5, 65, 8),
-    new THREE.MeshStandardMaterial({
-      color: 0x334155,
-      metalness: 0.6,
-      roughness: 0.4
-    }),
-    pylonPositions.length
+  const trunkInst = new THREE.InstancedMesh(
+    new THREE.CylinderGeometry(3.2, 4.5, 28, 7),
+    new THREE.MeshStandardMaterial({ color: 0x4a3b2c, roughness: 0.92 }),
+    treePositions.length
   );
-  const lampInst = new THREE.InstancedMesh(
-    new THREE.BoxGeometry(10, 4, 10),
-    new THREE.MeshStandardMaterial({
-      color: 0xe0f2fe,
-      emissive: 0x7dd3fc,
-      emissiveIntensity: 1.9
-    }),
-    pylonPositions.length
+  const canopyInst = new THREE.InstancedMesh(
+    new THREE.DodecahedronGeometry(19, 1),
+    new THREE.MeshStandardMaterial({ color: 0x2f4529, roughness: 0.88 }),
+    treePositions.length
   );
 
   const dummy = new THREE.Object3D();
-  pylonPositions.forEach((p, idx) => {
-    dummy.position.set(p.x, 32.5, p.z);
-    dummy.rotation.set(0, 0, 0);
-    dummy.scale.set(1, 1, 1);
+  treePositions.forEach((t, idx) => {
+    const scale = 0.85 + (idx % 4) * 0.14;
+    dummy.position.set(t.x, 14 * scale, t.z);
+    dummy.rotation.set(0, idx * 0.7, 0);
+    dummy.scale.set(scale, scale, scale);
     dummy.updateMatrix();
-    poleInst.setMatrixAt(idx, dummy.matrix);
+    trunkInst.setMatrixAt(idx, dummy.matrix);
 
-    dummy.position.set(p.x, 66, p.z);
+    dummy.position.set(t.x, 34 * scale, t.z);
+    dummy.scale.set(scale * 1.15, scale * 0.95, scale * 1.15);
     dummy.updateMatrix();
-    lampInst.setMatrixAt(idx, dummy.matrix);
+    canopyInst.setMatrixAt(idx, dummy.matrix);
   });
-  poleInst.instanceMatrix.needsUpdate = true;
-  lampInst.instanceMatrix.needsUpdate = true;
-  group.add(poleInst, lampInst);
+  trunkInst.instanceMatrix.needsUpdate = true;
+  canopyInst.instanceMatrix.needsUpdate = true;
+  group.add(trunkInst, canopyInst);
 
-  // 7. Instanced Distant Low-Poly Skyline Silhouettes
-  const skylineCount = 18;
-  const towerInst = new THREE.InstancedMesh(
+  // 7. Instanced Muted Urban Buildings on Distant Horizon
+  const buildingCount = 16;
+  const buildingInst = new THREE.InstancedMesh(
     new THREE.BoxGeometry(1, 1, 1),
     new THREE.MeshStandardMaterial({
-      color: 0x0f172a,
-      roughness: 0.9,
-      metalness: 0.2
+      color: 0x565d66,
+      roughness: 0.85,
+      metalness: 0.1
     }),
-    skylineCount
-  );
-  const crownInst = new THREE.InstancedMesh(
-    new THREE.BoxGeometry(1, 1, 1),
-    new THREE.MeshStandardMaterial({
-      color: 0x38bdf8,
-      emissive: 0x0284c7,
-      emissiveIntensity: 0.75
-    }),
-    skylineCount
+    buildingCount
   );
 
-  for (let i = 0; i < skylineCount; i++) {
-    const angle = (i / skylineCount) * Math.PI * 2;
-    const dist = 1150 + (i % 3) * 180;
+  for (let i = 0; i < buildingCount; i++) {
+    const angle = (i / buildingCount) * Math.PI * 2;
+    const dist = 1280 + (i % 3) * 190;
     const bx = worldWidth / 2 + Math.cos(angle) * dist;
     const bz = worldHeight / 2 + Math.sin(angle) * dist;
-    const bw = 90 + (i % 4) * 35;
-    const bd = 90 + ((i + 2) % 4) * 30;
-    const bh = 180 + (i % 5) * 90;
+    const bw = 95 + (i % 4) * 35;
+    const bd = 95 + ((i + 2) % 4) * 30;
+    const bh = 160 + (i % 5) * 75;
 
     dummy.position.set(bx, bh / 2, bz);
     dummy.rotation.set(0, 0, 0);
     dummy.scale.set(bw, bh, bd);
     dummy.updateMatrix();
-    towerInst.setMatrixAt(i, dummy.matrix);
-
-    dummy.position.set(bx, bh - 8, bz);
-    dummy.scale.set(bw + 4, 6, bd + 4);
-    dummy.updateMatrix();
-    crownInst.setMatrixAt(i, dummy.matrix);
+    buildingInst.setMatrixAt(i, dummy.matrix);
   }
-  towerInst.instanceMatrix.needsUpdate = true;
-  crownInst.instanceMatrix.needsUpdate = true;
-  group.add(towerInst, crownInst);
+  buildingInst.instanceMatrix.needsUpdate = true;
+  group.add(buildingInst);
 
   const dispose = () => {
     group.traverse((obj) => {

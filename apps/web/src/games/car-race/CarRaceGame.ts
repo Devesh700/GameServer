@@ -87,16 +87,41 @@ function pointToSegmentDistSq(p: Vec2, a: Vec2, b: Vec2): number {
   return distX * distX + distY * distY;
 }
 
+function createSkyDome(): THREE.Mesh {
+  const canvas = document.createElement('canvas');
+  canvas.width = 16;
+  canvas.height = 128;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    const grad = ctx.createLinearGradient(0, 0, 0, 128);
+    grad.addColorStop(0, '#6c8eb5');
+    grad.addColorStop(0.5, '#9cb2c9');
+    grad.addColorStop(0.72, '#b6c4d1');
+    grad.addColorStop(1, '#a8bac9');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, 16, 128);
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  const geo = new THREE.SphereGeometry(2800, 24, 14);
+  const mat = new THREE.MeshBasicMaterial({
+    map: tex,
+    side: THREE.BackSide,
+    fog: false,
+    depthWrite: false
+  });
+  return new THREE.Mesh(geo, mat);
+}
+
 function createSpeedLines(camera: THREE.PerspectiveCamera): {
   lines: THREE.LineSegments;
   material: THREE.LineBasicMaterial;
 } {
-  const count = 28;
+  const count = 24;
   const positions = new Float32Array(count * 6);
   for (let i = 0; i < count; i++) {
     const a = (i / count) * Math.PI * 2;
-    const innerR = 4.8 + (i % 3) * 0.6;
-    const outerR = innerR + 2.4 + (i % 2) * 1.1;
+    const innerR = 5.0 + (i % 3) * 0.6;
+    const outerR = innerR + 2.2 + (i % 2) * 1.0;
     const idx = i * 6;
     positions[idx] = Math.cos(a) * innerR;
     positions[idx + 1] = Math.sin(a) * innerR * 0.65;
@@ -108,10 +133,9 @@ function createSpeedLines(camera: THREE.PerspectiveCamera): {
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
   const material = new THREE.LineBasicMaterial({
-    color: 0xe0f2fe,
+    color: 0xffffff,
     transparent: true,
     opacity: 0,
-    blending: THREE.AdditiveBlending,
     depthTest: false
   });
   const lines = new THREE.LineSegments(geo, material);
@@ -132,6 +156,7 @@ export class CarRaceGame {
   private readonly scene: THREE.Scene;
   private readonly camera: THREE.PerspectiveCamera;
   private readonly renderer: THREE.WebGLRenderer;
+  private readonly skyDome: THREE.Mesh;
   private readonly trackAssets: Track3DAssets;
   private readonly particles: ParticleSystem3D;
   private readonly boostPads: BoostPadVisual[];
@@ -192,15 +217,23 @@ export class CarRaceGame {
     const width = this.container.clientWidth || 1280;
     const height = this.container.clientHeight || 720;
 
-    // Scene & Atmospheric Fog
+    // Scene & Late-Afternoon Daylight Horizon Fog
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0x0b1120);
-    this.scene.fog = new THREE.FogExp2(0x0b1120, 0.00058);
+    this.scene.background = new THREE.Color(0xa8bac9);
+    this.scene.fog = new THREE.Fog(0xa8bac9, 650, 2400);
+
+    this.skyDome = createSkyDome();
+    this.skyDome.position.set(
+      this.track.worldWidth / 2,
+      0,
+      this.track.worldHeight / 2
+    );
+    this.scene.add(this.skyDome);
 
     // Chase Camera + Speed Lines
-    this.camera = new THREE.PerspectiveCamera(62, width / height, 1, 4000);
+    this.camera = new THREE.PerspectiveCamera(60, width / height, 1, 4500);
     const spawn = this.track.spawnPoints[0];
-    this.camera.position.set(spawn.x - 110, 56, spawn.y);
+    this.camera.position.set(spawn.x - 105, 50, spawn.y);
     this.camera.lookAt(spawn.x + 60, 8, spawn.y);
     this.scene.add(this.camera);
 
@@ -208,26 +241,28 @@ export class CarRaceGame {
     this.speedLines = sl.lines;
     this.speedLinesMat = sl.material;
 
-    // WebGL Renderer
+    // WebGL Renderer with ACES Filmic Tone Mapping
     this.renderer = new THREE.WebGLRenderer({
       antialias: true,
       powerPreference: 'high-performance'
     });
     this.renderer.setSize(width, height);
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.05;
     this.container.appendChild(this.renderer.domElement);
 
-    // Lighting
-    const hemi = new THREE.HemisphereLight(0x7dd3fc, 0x1e293b, 0.85);
+    // Natural Late-Afternoon / Overcast Daylight Lighting
+    const hemi = new THREE.HemisphereLight(0x9db8d4, 0x3d3a35, 0.95);
     this.scene.add(hemi);
 
-    const dir = new THREE.DirectionalLight(0xf8fafc, 1.35);
-    dir.position.set(
-      this.track.worldWidth * 0.6,
-      650,
-      this.track.worldHeight * 0.35
+    const sun = new THREE.DirectionalLight(0xfff4e0, 1.75);
+    sun.position.set(
+      this.track.worldWidth * 0.72,
+      780,
+      this.track.worldHeight * 0.25
     );
-    this.scene.add(dir);
+    this.scene.add(sun);
 
     // Build 3D Track & Particles
     this.trackAssets = buildTrack3D(this.track);
@@ -659,18 +694,18 @@ export class CarRaceGame {
       Math.min(effectiveMaxSpeed, forwardSpeed)
     );
 
-    // Track longitudinal acceleration signal for body pitch weight transfer
     const rawAccel = dt > 0 ? (forwardSpeed - prevForwardSpeed) / dt : 0;
     this.localPred.accelSignal = lerp(
       this.localPred.accelSignal,
       rawAccel / Math.max(1, phys.acceleration),
-      1 - Math.exp(-12 * dt)
+      1 - Math.exp(-10 * dt)
     );
 
-    // 5. Speed-sensitive turn rate & high-speed stability
+    // 5. Speed-sensitive turn rate & high-speed understeer
     const speedRatio = Math.min(1, Math.abs(forwardSpeed) / 110);
-    const highSpeedStability =
-      1 - 0.25 * Math.min(1, Math.abs(forwardSpeed) / phys.maxSpeed);
+    const highSpeedUndersteer = this.localPred.isDrifting
+      ? 1
+      : 1 - 0.25 * Math.min(1, Math.abs(forwardSpeed) / phys.maxSpeed);
     const turnDir = forwardSpeed >= -5 ? 1 : -1;
     const turnMult = this.localPred.isDrifting ? phys.driftTurnMultiplier : 1;
 
@@ -680,7 +715,7 @@ export class CarRaceGame {
           phys.turnRateRad *
           turnMult *
           speedRatio *
-          highSpeedStability *
+          highSpeedUndersteer *
           turnDir *
           dt
     );
@@ -746,7 +781,7 @@ export class CarRaceGame {
       this.localPred.speed *= 0.65;
       this.localPred.vx *= 0.65;
       this.localPred.vy *= 0.65;
-      this.triggerImpact(this.localPred.x, this.localPred.y, 6);
+      this.triggerImpact(this.localPred.x, this.localPred.y, 5.5);
     }
 
     // 9. Vehicle-to-vehicle collision sparks & local push
@@ -768,12 +803,12 @@ export class CarRaceGame {
         this.triggerImpact(
           (this.localPred.x + other.x) * 0.5,
           (this.localPred.y + other.y) * 0.5,
-          4.5
+          4.0
         );
       }
     }
 
-    // 10. Drift FX: Skid marks, dense tire smoke, and charge-colored sparks
+    // 10. Drift FX: Skid marks, tire smoke, and sparks
     this.skidAccumulator += dt;
     if (this.localPred.isDrifting && this.skidAccumulator >= 0.025) {
       this.skidAccumulator = 0;
@@ -802,8 +837,8 @@ export class CarRaceGame {
 
     this.smokeAccumulator += dt;
     if (
-      this.smokeAccumulator >= 0.04 &&
-      Math.abs(this.localPred.speed) > 150 &&
+      this.smokeAccumulator >= 0.045 &&
+      Math.abs(this.localPred.speed) > 120 &&
       (this.localPred.isDrifting || Math.abs(input.steer) > 0 || !onTrack)
     ) {
       this.smokeAccumulator = 0;
@@ -818,7 +853,7 @@ export class CarRaceGame {
         serverLocal.x - this.localPred.x,
         serverLocal.y - this.localPred.y
       );
-      if (err > 130) {
+      if (err > 120) {
         this.localPred.x = serverLocal.x;
         this.localPred.y = serverLocal.y;
         this.localPred.angle = serverLocal.angle;
@@ -845,8 +880,8 @@ export class CarRaceGame {
   }
 
   private triggerImpact(x: number, z: number, shakeAmount: number): void {
-    this.cameraShake = Math.min(10, Math.max(this.cameraShake, shakeAmount));
-    this.particles.emitSparks(x, 6, z, 10);
+    this.cameraShake = Math.min(8, Math.max(this.cameraShake, shakeAmount));
+    this.particles.emitSparks(x, 6, z, 8);
   }
 
   private snapLocalToServer(): void {
@@ -857,7 +892,7 @@ export class CarRaceGame {
 
   private updateVisuals(input: Omit<PlayerInput, 'seq'>, dt: number): void {
     const remoteAlpha = 1 - Math.exp(-14 * dt);
-    const weightAlpha = 1 - Math.exp(-10 * dt);
+    const weightAlpha = 1 - Math.exp(-9 * dt);
 
     for (const [id, visual] of this.visuals.entries()) {
       const snap = this.serverVehicles.get(id);
@@ -885,23 +920,22 @@ export class CarRaceGame {
         steerVisual = -this.localPred.steerSmoothed * 0.34;
 
         if (this.localPred.isDrifting && this.localPred.steerSmoothed !== 0) {
-          targetSlip = -this.localPred.steerSmoothed * 0.38;
+          targetSlip = -this.localPred.steerSmoothed * 0.35;
         }
 
-        // Realistic chassis weight transfer: pitch (accel squat / brake dive) & roll (corner lean)
         const speedNorm = Math.min(
           1,
           Math.abs(this.localPred.speed) / this.physicsCfg.maxSpeed
         );
         targetPitch = THREE.MathUtils.clamp(
-          this.localPred.accelSignal * 0.055 + (boosting ? 0.03 : 0),
-          -0.07,
-          0.08
+          this.localPred.accelSignal * 0.045 + (boosting ? 0.025 : 0),
+          -0.06,
+          0.07
         );
         targetRoll =
           this.localPred.steerSmoothed *
           speedNorm *
-          (this.localPred.isDrifting ? 0.11 : 0.075);
+          (this.localPred.isDrifting ? 0.095 : 0.065);
       } else {
         visual.renderX = lerp(visual.renderX, snap.x, remoteAlpha);
         visual.renderZ = lerp(visual.renderZ, snap.y, remoteAlpha);
@@ -913,7 +947,7 @@ export class CarRaceGame {
         visual.renderSpeed = lerp(visual.renderSpeed, snap.speed, remoteAlpha);
         boosting = snap.speed > this.physicsCfg.maxSpeed * 1.05;
         if (snap.isDrifting) {
-          targetSlip = 0.28;
+          targetSlip = 0.25;
         }
       }
 
@@ -923,8 +957,6 @@ export class CarRaceGame {
 
       visual.mesh.root.position.set(visual.renderX, 0, visual.renderZ);
       visual.mesh.root.rotation.y = -visual.renderAngle;
-
-      // Apply drift slip + pitch + roll to bodyPivot
       visual.mesh.bodyPivot.rotation.set(
         visual.renderRoll,
         visual.renderSlip,
@@ -941,19 +973,16 @@ export class CarRaceGame {
       visual.mesh.frontLeftPivot.rotation.y = steerVisual;
       visual.mesh.frontRightPivot.rotation.y = steerVisual;
 
-      // Brake taillight glow + halos
-      visual.mesh.taillightMat.emissiveIntensity = braking ? 2.5 : 0.9;
-      for (const halo of visual.mesh.taillightHalos) {
-        halo.scale.setScalar(braking ? 1.45 : 1.0);
-      }
+      // Brake taillight glow
+      visual.mesh.taillightMat.emissiveIntensity = braking ? 2.2 : 0.7;
 
-      // Exhaust nitro flames (cyan on mini-turbo, orange on boost)
+      // Exhaust flames
       visual.mesh.flameMat.color.setHex(miniTurbo ? 0x38bdf8 : 0xf97316);
       visual.mesh.flameMat.emissive.setHex(miniTurbo ? 0x0ea5e9 : 0xf59e0b);
       for (const flame of visual.mesh.exhaustFlames) {
         flame.visible = boosting;
         if (boosting) {
-          const flicker = (miniTurbo ? 1.1 : 0.85) + Math.random() * 0.45;
+          const flicker = (miniTurbo ? 1.05 : 0.85) + Math.random() * 0.35;
           flame.scale.set(1, flicker, 1);
         }
       }
@@ -973,37 +1002,35 @@ export class CarRaceGame {
       localVisual.renderSpeed > this.physicsCfg.maxSpeed * 1.05;
 
     const speedRatio = Math.min(
-      1.3,
+      1.25,
       Math.abs(localVisual.renderSpeed) / this.physicsCfg.maxSpeed
     );
 
-    // Dynamic FOV widening (62 -> 82 deg) based on speed & nitro
-    const targetFov = 62 + speedRatio * 12 + (isBoosting ? 8 : 0);
+    const targetFov = 60 + speedRatio * 10 + (isBoosting ? 6 : 0);
     if (Math.abs(this.camera.fov - targetFov) > 0.1) {
-      this.camera.fov = lerp(this.camera.fov, targetFov, 1 - Math.exp(-8 * dt));
+      this.camera.fov = lerp(this.camera.fov, targetFov, 1 - Math.exp(-7 * dt));
       this.camera.updateProjectionMatrix();
     }
 
-    // FOV-synced radial speed lines
-    const highSpeedFrac = Math.max(0, speedRatio - 0.68) / 0.5;
+    // Subtle radial speed lines at top speed / boost
+    const highSpeedFrac = Math.max(0, speedRatio - 0.72) / 0.5;
     const targetLinesOpacity = isBoosting
-      ? 0.6
-      : Math.min(0.4, highSpeedFrac * 0.4);
+      ? 0.38
+      : Math.min(0.24, highSpeedFrac * 0.24);
     this.speedLinesMat.opacity = lerp(
       this.speedLinesMat.opacity,
       targetLinesOpacity,
-      1 - Math.exp(-10 * dt)
+      1 - Math.exp(-8 * dt)
     );
     if (this.speedLinesMat.opacity > 0.02) {
-      this.speedLines.rotation.z += dt * 0.65;
-      const pulse = 0.92 + Math.sin(this.elapsedTime * 28) * 0.08;
+      this.speedLines.rotation.z += dt * 0.55;
+      const pulse = 0.94 + Math.sin(this.elapsedTime * 24) * 0.06;
       this.speedLines.scale.set(pulse, pulse, 1);
     }
 
-    // Dynamic chase camera pull-back at high speed & nitro
-    const camDist = 104 + speedRatio * 18 + (isBoosting ? 10 : 0);
-    const camHeight = 50 + speedRatio * 4;
-    const lookAhead = 72 + speedRatio * 16;
+    const camDist = 98 + speedRatio * 14 + (isBoosting ? 8 : 0);
+    const camHeight = 46 + speedRatio * 4;
+    const lookAhead = 72 + speedRatio * 14;
 
     const desiredPos = new THREE.Vector3(
       localVisual.renderX - fx * camDist,
@@ -1021,7 +1048,7 @@ export class CarRaceGame {
       this.camTarget.copy(desiredTarget);
       this.camInitialized = true;
     } else {
-      const followAlpha = 1 - Math.exp(-10 * dt);
+      const followAlpha = 1 - Math.exp(-8.5 * dt);
       this.camPos.lerp(desiredPos, followAlpha);
       this.camTarget.lerp(desiredTarget, followAlpha);
     }
@@ -1125,12 +1152,12 @@ export class CarRaceGame {
       this.snapLocalToServer();
     }
 
-    // Animate 3D boost pads
     for (const pad of this.boostPads) {
-      pad.chevron.position.y = 2.5 + Math.sin(this.elapsedTime * 5) * 1.1;
-      const s = 1 + Math.sin(this.elapsedTime * 4) * 0.08;
-      pad.ring.scale.set(s, s, 1);
-      pad.halo.scale.set(s * 1.05, s * 1.05, 1);
+      pad.chevron.scale.set(
+        0.25,
+        1 + Math.sin(this.elapsedTime * 4) * 0.08,
+        1 + Math.sin(this.elapsedTime * 4) * 0.08
+      );
     }
 
     this.updateVisuals(input, dt);
@@ -1168,6 +1195,8 @@ export class CarRaceGame {
 
     this.particles.dispose();
     this.trackAssets.dispose();
+    this.skyDome.geometry.dispose();
+    (this.skyDome.material as THREE.Material).dispose();
     this.speedLines.geometry.dispose();
     this.speedLinesMat.dispose();
 
