@@ -15,7 +15,8 @@ import {
   Users,
   Trophy,
   Flame,
-  RotateCcw
+  RotateCcw,
+  Camera
 } from 'lucide-react';
 import {
   GAME_CATALOG,
@@ -120,8 +121,10 @@ function GameRoomContent() {
     countdown: 0
   });
   const [raceResults, setRaceResults] = useState<MatchResultPayload[] | null>(null);
+  const [cameraLabel, setCameraLabel] = useState<string>('Chase');
 
   const roomRef = useRef<Room | null>(null);
+  const cameraCycleRef = useRef<(() => string | void) | null>(null);
   const touchInputRef = useRef<TouchInputState>({
     throttle: false,
     brake: false,
@@ -270,6 +273,14 @@ function GameRoomContent() {
         onRaceFinished: (event: RaceFinishedEvent) => {
           setPhase(event.phase);
           setRaceResults(event.results);
+        },
+        onCameraModeChange: (nextMode: string) => {
+          setCameraLabel(
+            nextMode.charAt(0).toUpperCase() + nextMode.slice(1)
+          );
+        },
+        onReady: (ctrl: { cycleCamera: () => string }) => {
+          cameraCycleRef.current = () => ctrl.cycleCamera();
         }
       };
 
@@ -306,6 +317,17 @@ function GameRoomContent() {
     },
     [slug, mapId, raceMode, isOfflineFreeRoam]
   );
+
+  function handleCycleCamera() {
+    if (cameraCycleRef.current) {
+      const next = cameraCycleRef.current();
+      if (typeof next === 'string' && next.length > 0) {
+        setCameraLabel(next.charAt(0).toUpperCase() + next.slice(1));
+      }
+      return;
+    }
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'c', code: 'KeyC' }));
+  }
 
   function handleToggleReady() {
     if (!roomRef.current) return;
@@ -349,14 +371,14 @@ function GameRoomContent() {
   return (
     <div className="flex h-screen flex-col bg-[#070b14] text-white">
       {/* Top Room Bar */}
-      <header className="flex h-14 shrink-0 items-center justify-between border-b border-slate-800 bg-slate-950/90 px-4">
-        <div className="flex items-center gap-3">
+      <header className="flex h-12 shrink-0 items-center justify-between border-b border-slate-800 bg-slate-950/90 px-2.5 sm:h-14 sm:px-4">
+        <div className="flex items-center gap-2 sm:gap-3">
           <Link
             href="/"
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900 px-3 py-1.5 text-xs font-semibold text-slate-300 transition hover:bg-slate-800 hover:text-white"
+            className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1 text-xs font-semibold text-slate-300 transition hover:bg-slate-800 hover:text-white sm:px-3 sm:py-1.5"
           >
             <ArrowLeft className="h-3.5 w-3.5" />
-            Lobby
+            <span className="hidden sm:inline">Lobby</span>
           </Link>
           <div className="flex items-center gap-2">
             <span
@@ -385,10 +407,21 @@ function GameRoomContent() {
           )}
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-2 sm:gap-3">
+          {connectionState === 'connected' && (
+            <button
+              type="button"
+              onClick={handleCycleCamera}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] font-bold text-cyan-300 transition hover:bg-slate-800 sm:py-1.5"
+              title="Switch Camera (C)"
+            >
+              <Camera className="h-3.5 w-3.5" />
+              <span>{cameraLabel}</span>
+            </button>
+          )}
           {isOfflineFreeRoam ? (
-            <span className="rounded-full border border-emerald-500/40 bg-emerald-500/15 px-3 py-1 text-[11px] font-extrabold uppercase tracking-wider text-emerald-300">
-              OFFLINE FREE ROAM
+            <span className="rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 text-[10px] font-extrabold uppercase tracking-wider text-emerald-300 sm:px-3 sm:text-[11px]">
+              FREE ROAM
             </span>
           ) : (
             <>
@@ -443,7 +476,7 @@ function GameRoomContent() {
         {connectionState === 'connected' && (
           <>
             {/* Top-Left: Angled Position + Lap + Progress Bar (or Free Roam Badge) */}
-            <div className="pointer-events-none absolute left-3 top-3 z-10 flex flex-col gap-1.5 sm:left-5 sm:top-4">
+            <div className="pointer-events-none absolute left-2.5 top-2.5 z-10 flex origin-top-left scale-90 flex-col gap-1.5 sm:left-5 sm:top-4 sm:scale-100">
               {isOfflineFreeRoam ? (
                 <div className="flex -skew-x-12 items-center gap-2.5 rounded-xl border border-emerald-500/40 bg-slate-950/80 px-4 py-2 shadow-xl backdrop-blur-md">
                   <div className="skew-x-12">
@@ -494,8 +527,8 @@ function GameRoomContent() {
               )}
             </div>
 
-            {/* Top-Center: Segmented Asphalt Nitro Bar + Drift Callout */}
-            <div className="pointer-events-none absolute left-1/2 top-3 z-10 flex -translate-x-1/2 flex-col items-center gap-1.5 sm:top-4">
+            {/* Top-Center (Top-Right on narrow portrait): Segmented Asphalt Nitro Bar + Drift Callout */}
+            <div className="pointer-events-none absolute right-2.5 top-2.5 z-10 flex flex-col items-end gap-1.5 sm:left-1/2 sm:right-auto sm:top-4 sm:-translate-x-1/2 sm:items-center">
               <div className="flex items-center gap-2 rounded-xl border border-slate-700/80 bg-slate-950/80 px-3 py-1.5 shadow-xl backdrop-blur-md">
                 <Flame
                   className={`h-4 w-4 ${
@@ -559,7 +592,7 @@ function GameRoomContent() {
               const dashOffset = arcLength * (1 - rpmRatio);
 
               return (
-                <div className="pointer-events-none absolute bottom-36 right-3 z-10 flex items-center gap-3 md:bottom-5 md:right-6">
+                <div className="pointer-events-none absolute bottom-36 right-2.5 z-10 flex origin-bottom-right scale-90 items-center gap-3 md:bottom-5 md:right-6 md:scale-100">
                   <div className="relative flex -skew-x-12 items-center gap-3 rounded-2xl border border-slate-700/80 bg-slate-950/85 px-4 py-2.5 shadow-2xl backdrop-blur-md">
                     <div className="relative flex h-14 w-24 skew-x-12 flex-col items-center justify-end">
                       <svg
@@ -615,14 +648,15 @@ function GameRoomContent() {
           </>
         )}
 
-        {/* Desktop Keyboard Hint */}
+        {/* Desktop Keyboard & Orbit Hint */}
         {connectionState === 'connected' && (
           <div className="pointer-events-none absolute inset-x-0 bottom-3 z-10 hidden justify-center md:flex">
             <div className="rounded-full border border-slate-800/80 bg-slate-950/70 px-4 py-1 text-[11px] font-medium text-slate-400 backdrop-blur-md">
               <span className="text-slate-200">WASD / Arrows</span> Drive •{' '}
               <span className="text-slate-200">Space</span> Boost •{' '}
-              <span className="text-cyan-300">Shift</span> or{' '}
-              <span className="text-cyan-300">Brake + Steer</span> Drift
+              <span className="text-cyan-300">Brake + Steer</span> Drift •{' '}
+              <span className="text-amber-300">C</span> Camera •{' '}
+              <span className="text-slate-200">Drag</span> Orbit
             </div>
           </div>
         )}

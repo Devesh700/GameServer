@@ -1,0 +1,21 @@
+# GameHub — Free 3D Browser Multiplayer Racing Platform
+
+> GameHub lets players jump into 60 FPS 3D WebGL multiplayer car and motorcycle races in under 15 seconds with zero downloads, Guest mode, Private Room codes, and Offline Free Roam.
+
+## Games Available
+- **Car Race** (`/games/car-race`): 3D sports car racing with realistic aerodynamic drag, Ackermann steering, drifting, mini-turbo boosts, 4 camera perspectives (Chase, Hood, Bumper, Overhead), on-screen camera orbit, and AI traffic in Offline Free Roam.
+- **Motor Race** (`/games/motor-race`): 3D superbike racing with knee-down cornering lean, nitro exhaust flames, highway obstacle dodging, 4 camera perspectives (Chase, Cockpit, Bumper, Overhead), and Offline Free Roam.
+
+## Tracks & Modes
+- **Tracks**: Coastal Highway (Easy), Metro Grand Prix (Medium), Alpine Pass (Hard).
+- **Modes**: Circuit Race (3 Laps), Sprint (1 Lap), Time Trial (Solo Hotlap), Free Roam (Offline with AI traffic — no server needed).
+
+## Controls
+- **Desktop**: `WASD` or `Arrow Keys` to drive, `Space` for Nitro Boost, `Brake + Steer` to Drift, `C` to switch camera perspective, `Mouse Drag` to orbit camera.
+- **Mobile**: Portrait & landscape responsive HUD with circular steering wheel control, Auto-Accel toggle, Brake-to-Drift pedal, and Nitro button.
+
+## Key Pages
+- Home & Game Catalog: `/`
+- Car Race: `/games/car-race`
+- Motor Race: `/games/motor-race`
+- Global Leaderboards: `/leaderboards`
