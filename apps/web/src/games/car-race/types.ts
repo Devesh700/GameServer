@@ -1,0 +1,56 @@
+import type { Room } from 'colyseus.js';
+import type {
+  PlayerInput,
+  RaceFinishedEvent,
+  RoomPhase
+} from '@gamehub/shared';
+
+export type TouchInputState = Omit<PlayerInput, 'seq'>;
+
+export interface CarRaceHudState {
+  lap: number;
+  totalLaps: number;
+  position: number;
+  totalRacers: number;
+  speed: number;
+  boostFuel: number;
+  phase: RoomPhase;
+  countdown: number;
+}
+
+export interface CarRaceCallbacks {
+  onHudUpdate?: (hud: CarRaceHudState) => void;
+  onCountdown?: (countdown: number) => void;
+  onRaceStart?: () => void;
+  onLapCompleted?: (event: {
+    sessionId: string;
+    lap: number;
+    lapTimeMs: number;
+  }) => void;
+  onRaceFinished?: (event: RaceFinishedEvent) => void;
+}
+
+export interface CarRaceMountOptions {
+  container: HTMLElement;
+  room: Room;
+  touchInputRef?: { current: TouchInputState };
+  callbacks?: CarRaceCallbacks;
+}
+
+export interface ServerVehicleSnapshot {
+  sessionId: string;
+  displayName: string;
+  x: number;
+  y: number;
+  angle: number;
+  speed: number;
+  lap: number;
+  checkpointIndex: number;
+  boostFuel: number;
+  isBot: boolean;
+  isReady: boolean;
+  finished: boolean;
+  finishTimeMs: number;
+  vehicleColor: string;
+  lastProcessedSeq: number;
+}
