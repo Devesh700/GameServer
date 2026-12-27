@@ -4,14 +4,28 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "tsc --noEmit",
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
     "typecheck": "tsc --noEmit",
     "lint": "tsc --noEmit"
   },
   "dependencies": {
-    "@gamehub/shared": "workspace:*"
+    "@gamehub/shared": "workspace:*",
+    "@supabase/supabase-js": "^2.121.0",
+    "colyseus.js": "^0.16.22",
+    "lucide-react": "^1.96.0",
+    "next": "^16.5.3",
+    "phaser": "^4.3.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
   },
   "devDependencies": {
+    "@tailwindcss/postcss": "^4.3.5",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "postcss": "^8.5.35",
+    "tailwindcss": "^4.3.5",
     "typescript": "^5.8.0"
   }
 }
