@@ -2,8 +2,8 @@
 
 | ID | Requirement | Source | Status |
 |----|-------------|--------|--------|
-| REQ-01 | Initialize `pnpm` + Turborepo monorepo with `packages/shared`, `apps/web`, `apps/game-server` | SPEC goal 4 | Pending |
-| REQ-02 | Define shared room contracts, input packets, track/checkpoint data, and physics constants in `packages/shared` | SPEC goal 2, 4 | Pending |
+| REQ-01 | Initialize `pnpm` + Turborepo monorepo with `packages/shared`, `apps/web`, `apps/game-server` | SPEC goal 4 | Done |
+| REQ-02 | Define shared room contracts, input packets, track/checkpoint data, and physics constants in `packages/shared` | SPEC goal 2, 4 | Done |
 | REQ-03 | Build Next.js portal with game catalog (`Car Race`, `Motor Race`), Guest nickname mode, and Supabase Auth | SPEC goal 1 | Pending |
 | REQ-04 | Build Quick Match & 6-char Private Room lobby UI with Render cold-start retry/loading state | SPEC goal 1, 3 | Pending |
 | REQ-05 | Build reusable `<GameCanvas />` (isolated from React state) and responsive desktop + mobile `<TouchControls />` | SPEC goal 2 | Pending |

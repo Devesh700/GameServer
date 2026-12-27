@@ -1,10 +1,10 @@
 # ROADMAP.md
 
-> **Current Phase**: Not started
+> **Current Phase**: Phase 1 Complete (Next: Phase 2)
 > **Milestone**: v1.0
 
 ## Must-Haves (from SPEC)
-- [ ] Monorepo (`pnpm` + Turborepo) with `packages/shared`, `apps/web`, `apps/game-server`
+- [x] Monorepo (`pnpm` + Turborepo) with `packages/shared`, `apps/web`, `apps/game-server`
 - [ ] Authoritative 20 Hz Colyseus server + 60 FPS Phaser 3 client (isolated from React state)
 - [ ] Playable multiplayer **Car Race** and **Motor Race** with desktop & mobile controls
 - [ ] Guest play + Supabase Auth + persistent `/leaderboards`
@@ -13,7 +13,7 @@
 ## Phases
 
 ### Phase 1: Monorepo & Shared Contracts Foundation
-**Status**: ⬜ Not Started
+**Status**: ✅ Complete (`01-01-SUMMARY.md`)
 **Objective**: Scaffold `pnpm` + Turborepo monorepo, TypeScript/ESLint configs, and `packages/shared` (room types, input packets, track/checkpoint definitions, vehicle physics constants).
 **Requirements**: REQ-01, REQ-02
 
