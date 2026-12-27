@@ -1,0 +1,262 @@
+import * as THREE from 'three';
+
+export interface CarMesh3D {
+  root: THREE.Group;
+  wheels: THREE.Mesh[];
+  frontLeftPivot: THREE.Group;
+  frontRightPivot: THREE.Group;
+  exhaustFlames: THREE.Mesh[];
+  taillightMat: THREE.MeshStandardMaterial;
+  nameplate: THREE.Sprite;
+  dispose: () => void;
+}
+
+function createNameplateTexture(
+  text: string,
+  isLocal: boolean
+): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 256;
+  canvas.height = 64;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = isLocal
+      ? 'rgba(15, 23, 42, 0.85)'
+      : 'rgba(15, 23, 42, 0.7)';
+    ctx.beginPath();
+    ctx.roundRect(16, 12, 224, 40, 12);
+    ctx.fill();
+
+    ctx.strokeStyle = isLocal ? '#facc15' : '#475569';
+    ctx.lineWidth = 3;
+    ctx.stroke();
+
+    ctx.font = isLocal
+      ? 'bold 22px system-ui, -apple-system, sans-serif'
+      : '600 20px system-ui, -apple-system, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = isLocal ? '#fde047' : '#e2e8f0';
+    ctx.fillText(text.slice(0, 16), 128, 33);
+  }
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.needsUpdate = true;
+  return texture;
+}
+
+function parseColor(hex: string): number {
+  if (!/^#[0-9a-fA-F]{6}$/.test(hex)) return 0x3b82f6;
+  return Number.parseInt(hex.slice(1), 16);
+}
+
+/**
+ * Builds a sleek 3D sports car oriented along +X (with +Y up).
+ */
+export function createCarMesh3D(
+  displayName: string,
+  vehicleColor: string,
+  isLocal: boolean
+): CarMesh3D {
+  const root = new THREE.Group();
+  const bodyColor = parseColor(vehicleColor);
+
+  const bodyMat = new THREE.MeshStandardMaterial({
+    color: bodyColor,
+    metalness: 0.55,
+    roughness: 0.28
+  });
+  const cabinMat = new THREE.MeshStandardMaterial({
+    color: 0x0f172a,
+    metalness: 0.85,
+    roughness: 0.12
+  });
+  const trimMat = new THREE.MeshStandardMaterial({
+    color: 0x1e293b,
+    metalness: 0.5,
+    roughness: 0.45
+  });
+  const stripeMat = new THREE.MeshStandardMaterial({
+    color: 0xf8fafc,
+    roughness: 0.35
+  });
+  const wheelMat = new THREE.MeshStandardMaterial({
+    color: 0x090d16,
+    roughness: 0.85
+  });
+  const rimMat = new THREE.MeshStandardMaterial({
+    color: 0x94a3b8,
+    metalness: 0.8,
+    roughness: 0.25
+  });
+  const headlightMat = new THREE.MeshStandardMaterial({
+    color: 0xfef9c3,
+    emissive: 0xfef08a,
+    emissiveIntensity: 1.8
+  });
+  const taillightMat = new THREE.MeshStandardMaterial({
+    color: 0xef4444,
+    emissive: 0xdc2626,
+    emissiveIntensity: 0.9
+  });
+  const flameMat = new THREE.MeshStandardMaterial({
+    color: 0xf97316,
+    emissive: 0xf59e0b,
+    emissiveIntensity: 2.0,
+    transparent: true,
+    opacity: 0.9
+  });
+
+  // Lower wedge chassis
+  const lowerBody = new THREE.Mesh(
+    new THREE.BoxGeometry(38, 6.5, 20),
+    bodyMat
+  );
+  lowerBody.position.set(0, 5.5, 0);
+  lowerBody.castShadow = true;
+  root.add(lowerBody);
+
+  // Sloped front nose
+  const frontNose = new THREE.Mesh(
+    new THREE.BoxGeometry(12, 4, 18),
+    bodyMat
+  );
+  frontNose.position.set(16, 4.5, 0);
+  frontNose.rotation.z = -0.18;
+  root.add(frontNose);
+
+  // Racing stripe
+  const stripe = new THREE.Mesh(
+    new THREE.BoxGeometry(36, 0.6, 4.2),
+    stripeMat
+  );
+  stripe.position.set(0, 8.9, 0);
+  root.add(stripe);
+
+  // Tinted cabin
+  const cabin = new THREE.Mesh(
+    new THREE.BoxGeometry(17, 5.5, 14.5),
+    cabinMat
+  );
+  cabin.position.set(-2, 10.8, 0);
+  root.add(cabin);
+
+  // Rear wing + twin struts
+  const wing = new THREE.Mesh(
+    new THREE.BoxGeometry(5, 1.4, 21),
+    trimMat
+  );
+  wing.position.set(-18, 12.2, 0);
+  root.add(wing);
+
+  for (const zOffset of [-6, 6]) {
+    const strut = new THREE.Mesh(
+      new THREE.BoxGeometry(2, 4, 1.4),
+      trimMat
+    );
+    strut.position.set(-17.5, 10, zOffset);
+    root.add(strut);
+  }
+
+  // Headlights & Taillights
+  for (const zOffset of [-6.5, 6.5]) {
+    const hl = new THREE.Mesh(
+      new THREE.BoxGeometry(1.5, 2, 3.8),
+      headlightMat
+    );
+    hl.position.set(19.5, 5.5, zOffset);
+    root.add(hl);
+
+    const tl = new THREE.Mesh(
+      new THREE.BoxGeometry(1.5, 2, 4.2),
+      taillightMat
+    );
+    tl.position.set(-19.2, 6.2, zOffset);
+    root.add(tl);
+  }
+
+  // Dual Nitro Exhaust Flames
+  const exhaustFlames: THREE.Mesh[] = [];
+  for (const zOffset of [-4.5, 4.5]) {
+    const flame = new THREE.Mesh(
+      new THREE.ConeGeometry(2.2, 14, 8),
+      flameMat
+    );
+    flame.rotation.z = Math.PI / 2;
+    flame.position.set(-26, 4.5, zOffset);
+    flame.visible = false;
+    root.add(flame);
+    exhaustFlames.push(flame);
+  }
+
+  // 4 Spinning Wheels (front 2 inside steer pivots)
+  const wheels: THREE.Mesh[] = [];
+  const wheelGeo = new THREE.CylinderGeometry(4.2, 4.2, 3.4, 14);
+  const rimGeo = new THREE.CylinderGeometry(2.2, 2.2, 3.6, 8);
+
+  const makeWheel = () => {
+    const w = new THREE.Mesh(wheelGeo, wheelMat);
+    w.rotation.x = Math.PI / 2;
+    const r = new THREE.Mesh(rimGeo, rimMat);
+    w.add(r);
+    wheels.push(w);
+    return w;
+  };
+
+  const frontLeftPivot = new THREE.Group();
+  frontLeftPivot.position.set(12, 4.2, -10.5);
+  frontLeftPivot.add(makeWheel());
+  root.add(frontLeftPivot);
+
+  const frontRightPivot = new THREE.Group();
+  frontRightPivot.position.set(12, 4.2, 10.5);
+  frontRightPivot.add(makeWheel());
+  root.add(frontRightPivot);
+
+  const rearLeft = makeWheel();
+  rearLeft.position.set(-12, 4.2, -10.5);
+  root.add(rearLeft);
+
+  const rearRight = makeWheel();
+  rearRight.position.set(-12, 4.2, 10.5);
+  root.add(rearRight);
+
+  // Floating Nameplate
+  const labelText = isLocal ? `${displayName} (You)` : displayName;
+  const spriteTex = createNameplateTexture(labelText, isLocal);
+  const spriteMat = new THREE.SpriteMaterial({
+    map: spriteTex,
+    transparent: true,
+    depthTest: false
+  });
+  const nameplate = new THREE.Sprite(spriteMat);
+  nameplate.scale.set(42, 10.5, 1);
+  nameplate.position.set(0, 24, 0);
+  root.add(nameplate);
+
+  const dispose = () => {
+    spriteTex.dispose();
+    spriteMat.dispose();
+    root.traverse((obj) => {
+      if (obj instanceof THREE.Mesh) {
+        obj.geometry.dispose();
+        if (Array.isArray(obj.material)) {
+          obj.material.forEach((m) => m.dispose());
+        } else {
+          obj.material.dispose();
+        }
+      }
+    });
+  };
+
+  return {
+    root,
+    wheels,
+    frontLeftPivot,
+    frontRightPivot,
+    exhaustFlames,
+    taillightMat,
+    nameplate,
+    dispose
+  };
+}

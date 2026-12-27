@@ -1,4 +1,4 @@
-import * as Phaser from 'phaser';
+import * as THREE from 'three';
 import type { Room } from 'colyseus.js';
 import {
   LAPS_TO_WIN,
@@ -9,29 +9,24 @@ import {
   type RoomPhase,
   type Vec2
 } from '@gamehub/shared';
-import { renderApexCircuit } from './trackRenderer';
+import { createCarMesh3D, type CarMesh3D } from './carMesh3d';
+import { ParticleSystem3D } from './particles3d';
+import { buildTrack3D, type BoostPadVisual } from './track3d';
 import type {
   CarRaceCallbacks,
   CarRaceHudState,
+  CarRaceMountOptions,
   ServerVehicleSnapshot,
   TouchInputState
 } from './types';
 
-export interface CarRaceInitData {
-  room: Room;
-  touchInputRef?: { current: TouchInputState };
-  callbacks?: CarRaceCallbacks;
-}
-
-interface VehicleVisual {
-  container: Phaser.GameObjects.Container;
-  flame: Phaser.GameObjects.Graphics;
-  label: Phaser.GameObjects.Text;
+interface VehicleVisualState {
+  mesh: CarMesh3D;
   isLocal: boolean;
-  color: string;
   renderX: number;
-  renderY: number;
+  renderZ: number;
   renderAngle: number;
+  renderSpeed: number;
 }
 
 interface LocalPredictionState {
@@ -44,24 +39,15 @@ interface LocalPredictionState {
   isBoosting: boolean;
 }
 
-interface KeyBindings {
-  up: Phaser.Input.Keyboard.Key;
-  down: Phaser.Input.Keyboard.Key;
-  left: Phaser.Input.Keyboard.Key;
-  right: Phaser.Input.Keyboard.Key;
-  w: Phaser.Input.Keyboard.Key;
-  s: Phaser.Input.Keyboard.Key;
-  a: Phaser.Input.Keyboard.Key;
-  d: Phaser.Input.Keyboard.Key;
-  space: Phaser.Input.Keyboard.Key;
-  shift: Phaser.Input.Keyboard.Key;
-}
-
 function normalizeAngle(angle: number): number {
   let a = angle;
   while (a > Math.PI) a -= Math.PI * 2;
   while (a < -Math.PI) a += Math.PI * 2;
   return a;
+}
+
+function lerp(a: number, b: number, t: number): number {
+  return a + (b - a) * t;
 }
 
 function lerpAngle(current: number, target: number, t: number): number {
@@ -89,27 +75,27 @@ function pointToSegmentDistSq(p: Vec2, a: Vec2, b: Vec2): number {
   return distX * distX + distY * distY;
 }
 
-function parseHexColor(hex: string, fallback = 0x3b82f6): number {
-  if (!/^#[0-9a-fA-F]{6}$/.test(hex)) return fallback;
-  return Number.parseInt(hex.slice(1), 16);
-}
-
-export class CarRaceScene extends Phaser.Scene {
+export class CarRaceGame {
   private readonly track = TRACKS['car-race'];
   private readonly physicsCfg = VEHICLE_PHYSICS['car-race'];
 
-  private room!: Room;
-  private touchInputRef?: { current: TouchInputState };
-  private callbacks?: CarRaceCallbacks;
+  private readonly container: HTMLElement;
+  private readonly room: Room;
+  private readonly touchInputRef?: { current: TouchInputState };
+  private readonly callbacks?: CarRaceCallbacks;
 
-  private keys: KeyBindings | null = null;
-  private isDestroyed = false;
+  private readonly scene: THREE.Scene;
+  private readonly camera: THREE.PerspectiveCamera;
+  private readonly renderer: THREE.WebGLRenderer;
+  private readonly particles: ParticleSystem3D;
+  private readonly boostPads: BoostPadVisual[];
+  private readonly resizeObserver: ResizeObserver;
 
-  private phase: RoomPhase = 'waiting';
-  private countdown = 0;
+  private readonly pressedKeys = new Set<string>();
+  private readonly serverVehicles = new Map<string, ServerVehicleSnapshot>();
+  private readonly visuals = new Map<string, VehicleVisualState>();
+  private readonly unsubHandlers: Array<() => void> = [];
 
-  private serverVehicles = new Map<string, ServerVehicleSnapshot>();
-  private visuals = new Map<string, VehicleVisual>();
   private localPred: LocalPredictionState = {
     initialized: false,
     x: 0,
@@ -120,6 +106,9 @@ export class CarRaceScene extends Phaser.Scene {
     isBoosting: false
   };
 
+  private phase: RoomPhase = 'waiting';
+  private countdown = 0;
+
   private inputSeq = 0;
   private lastSentInputAt = 0;
   private lastSentInputKey = '';
@@ -127,65 +116,91 @@ export class CarRaceScene extends Phaser.Scene {
   private lastHudEmitAt = 0;
   private lastHudSignature = '';
 
-  private unsubHandlers: Array<() => void> = [];
+  private cameraShake = 0;
+  private camPos = new THREE.Vector3();
+  private camTarget = new THREE.Vector3();
+  private camInitialized = false;
 
-  constructor() {
-    super({ key: 'CarRaceScene' });
-  }
+  private rafId = 0;
+  private lastFrameTime = 0;
+  private elapsedTime = 0;
+  private smokeAccumulator = 0;
+  private isDestroyed = false;
 
-  create(): void {
-    const initData = this.registry.get('carRaceInit') as
-      | CarRaceInitData
-      | undefined;
-    if (!initData) {
-      return;
-    }
+  constructor(options: CarRaceMountOptions) {
+    this.container = options.container;
+    this.room = options.room;
+    this.touchInputRef = options.touchInputRef;
+    this.callbacks = options.callbacks;
 
-    this.room = initData.room;
-    this.touchInputRef = initData.touchInputRef;
-    this.callbacks = initData.callbacks;
-    this.isDestroyed = false;
+    const width = this.container.clientWidth || 1280;
+    const height = this.container.clientHeight || 720;
 
-    // Render Apex Circuit track
-    renderApexCircuit(this, this.track);
+    // Scene & Atmospheric Fog
+    this.scene = new THREE.Scene();
+    this.scene.background = new THREE.Color(0x0b1120);
+    this.scene.fog = new THREE.FogExp2(0x0b1120, 0.00058);
 
-    // Camera bounds
-    this.cameras.main.setBounds(
-      0,
-      0,
-      this.track.worldWidth,
-      this.track.worldHeight
-    );
-    this.cameras.main.centerOn(
-      this.track.spawnPoints[0].x,
-      this.track.spawnPoints[0].y
-    );
+    // Chase Camera
+    this.camera = new THREE.PerspectiveCamera(62, width / height, 1, 4000);
+    const spawn = this.track.spawnPoints[0];
+    this.camera.position.set(spawn.x - 110, 56, spawn.y);
+    this.camera.lookAt(spawn.x + 60, 8, spawn.y);
 
-    // Setup keyboard bindings
-    if (this.input.keyboard) {
-      this.keys = {
-        up: this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.UP),
-        down: this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.DOWN),
-        left: this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.LEFT),
-        right: this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.RIGHT),
-        w: this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.W),
-        s: this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.S),
-        a: this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.A),
-        d: this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.D),
-        space: this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.SPACE),
-        shift: this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.SHIFT)
-      };
-    }
+    // WebGL Renderer
+    this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+    this.renderer.setSize(width, height);
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.container.appendChild(this.renderer.domElement);
 
+    // Lighting
+    const hemi = new THREE.HemisphereLight(0x7dd3fc, 0x1e293b, 0.85);
+    this.scene.add(hemi);
+
+    const dir = new THREE.DirectionalLight(0xf8fafc, 1.35);
+    dir.position.set(this.track.worldWidth * 0.6, 650, this.track.worldHeight * 0.35);
+    this.scene.add(dir);
+
+    // Build 3D Track & Particles
+    const trackAssets = buildTrack3D(this.track);
+    this.scene.add(trackAssets.group);
+    this.boostPads = trackAssets.boostPads;
+
+    this.particles = new ParticleSystem3D();
+    this.scene.add(this.particles.group);
+
+    // Input & Resize listeners
+    window.addEventListener('keydown', this.handleKeyDown);
+    window.addEventListener('keyup', this.handleKeyUp);
+
+    this.resizeObserver = new ResizeObserver(() => this.handleResize());
+    this.resizeObserver.observe(this.container);
+
+    // Colyseus room sync
     this.bindRoomEvents();
-
-    // Sync initial state if already populated
     if (this.room.state) {
       this.syncFromRoomState(this.room.state as Record<string, unknown>);
     }
 
-    this.events.once(Phaser.Scenes.Events.SHUTDOWN, () => this.cleanup());
-    this.events.once(Phaser.Scenes.Events.DESTROY, () => this.cleanup());
+    this.lastFrameTime = performance.now();
+    this.rafId = requestAnimationFrame(this.loop);
+  }
+
+  private readonly handleKeyDown = (e: KeyboardEvent): void => {
+    this.pressedKeys.add(e.code);
+  };
+
+  private readonly handleKeyUp = (e: KeyboardEvent): void => {
+    this.pressedKeys.delete(e.code);
+  };
+
+  private handleResize(): void {
+    if (this.isDestroyed) return;
+    const width = this.container.clientWidth || 1280;
+    const height = this.container.clientHeight || 720;
+    this.camera.aspect = width / height;
+    this.camera.updateProjectionMatrix();
+    this.renderer.setSize(width, height);
   }
 
   private bindRoomEvents(): void {
@@ -289,7 +304,20 @@ export class CarRaceScene extends Phaser.Scene {
       this.serverVehicles.set(id, snap);
 
       if (!this.visuals.has(id)) {
-        this.createVehicleVisual(snap);
+        const isLocal = id === this.room.sessionId;
+        const mesh = createCarMesh3D(snap.displayName, snap.vehicleColor, isLocal);
+        mesh.root.position.set(snap.x, 0, snap.y);
+        mesh.root.rotation.y = -snap.angle;
+        this.scene.add(mesh.root);
+
+        this.visuals.set(id, {
+          mesh,
+          isLocal,
+          renderX: snap.x,
+          renderZ: snap.y,
+          renderAngle: snap.angle,
+          renderSpeed: snap.speed
+        });
       }
 
       if (id === this.room.sessionId) {
@@ -308,135 +336,31 @@ export class CarRaceScene extends Phaser.Scene {
       }
     });
 
-    // Remove visuals for disconnected vehicles
     for (const [id, visual] of this.visuals.entries()) {
       if (!seenIds.has(id)) {
-        visual.container.destroy();
-        visual.label.destroy();
+        this.scene.remove(visual.mesh.root);
+        visual.mesh.dispose();
         this.visuals.delete(id);
         this.serverVehicles.delete(id);
       }
     }
   }
 
-  private createVehicleVisual(snap: ServerVehicleSnapshot): void {
-    const isLocal = snap.sessionId === this.room.sessionId;
-    const bodyColor = parseHexColor(snap.vehicleColor);
-
-    const container = this.add.container(snap.x, snap.y);
-    container.setDepth(isLocal ? 12 : 10);
-
-    // Drop shadow
-    const shadow = this.add.graphics();
-    shadow.fillStyle(0x000000, 0.35);
-    shadow.fillRoundedRect(-18, -10, 40, 24, 6);
-    container.add(shadow);
-
-    // Boost flame (behind car)
-    const flame = this.add.graphics();
-    flame.fillStyle(0xf97316, 0.9);
-    flame.fillTriangle(-18, -5, -18, 5, -34, 0);
-    flame.fillStyle(0xfef08a, 0.95);
-    flame.fillTriangle(-18, -3, -18, 3, -28, 0);
-    flame.setVisible(false);
-    container.add(flame);
-
-    // Car chassis & wheels
-    const body = this.add.graphics();
-
-    // 4 wheels
-    body.fillStyle(0x0f172a, 1);
-    body.fillRoundedRect(-14, -13, 10, 4, 1);
-    body.fillRoundedRect(6, -13, 10, 4, 1);
-    body.fillRoundedRect(-14, 9, 10, 4, 1);
-    body.fillRoundedRect(6, 9, 10, 4, 1);
-
-    // Main body
-    body.fillStyle(bodyColor, 1);
-    body.fillRoundedRect(-18, -10, 36, 20, 5);
-    body.lineStyle(2, isLocal ? 0xfacc15 : 0x0f172a, 0.95);
-    body.strokeRoundedRect(-18, -10, 36, 20, 5);
-
-    // Racing stripe
-    body.fillStyle(0xffffff, 0.65);
-    body.fillRect(-16, -2, 32, 4);
-
-    // Windshield & rear window
-    body.fillStyle(0x0f172a, 0.85);
-    body.fillRoundedRect(2, -7, 8, 14, 2);
-    body.fillRoundedRect(-12, -6, 5, 12, 1);
-
-    // Headlights
-    body.fillStyle(0xfef08a, 0.95);
-    body.fillRect(16, -8, 2, 4);
-    body.fillRect(16, 4, 2, 4);
-
-    // Taillights
-    body.fillStyle(0xef4444, 0.95);
-    body.fillRect(-18, -8, 2, 4);
-    body.fillRect(-18, 4, 2, 4);
-
-    container.add(body);
-
-    const labelText = isLocal ? `${snap.displayName} (You)` : snap.displayName;
-    const label = this.add
-      .text(snap.x, snap.y - 26, labelText, {
-        fontFamily: 'system-ui, -apple-system, sans-serif',
-        fontSize: '11px',
-        fontStyle: isLocal ? 'bold' : 'normal',
-        color: isLocal ? '#fde047' : '#e2e8f0',
-        backgroundColor: '#0f172a99',
-        padding: { x: 5, y: 2 }
-      })
-      .setOrigin(0.5, 1)
-      .setDepth(15);
-
-    const visual: VehicleVisual = {
-      container,
-      flame,
-      label,
-      isLocal,
-      color: snap.vehicleColor,
-      renderX: snap.x,
-      renderY: snap.y,
-      renderAngle: snap.angle
-    };
-
-    this.visuals.set(snap.sessionId, visual);
-
-    if (isLocal) {
-      this.cameras.main.startFollow(container, true, 0.14, 0.14);
-    }
-  }
-
-  override update(time: number, deltaMs: number): void {
-    if (this.isDestroyed || !this.room) {
-      return;
-    }
-
-    const dt = Math.min(deltaMs, 50) / 1000;
-    const input = this.sampleInput();
-
-    if (this.phase === 'racing') {
-      this.maybeSendInput(time, input);
-      this.stepLocalPrediction(input, dt);
-    } else {
-      this.snapLocalToServer();
-    }
-
-    this.updateVisuals(dt);
-    this.emitHud(false, time);
-  }
-
   private sampleInput(): Omit<PlayerInput, 'seq'> {
     const touch = this.touchInputRef?.current;
-    const k = this.keys;
 
-    const kbThrottle = Boolean(k && (k.up.isDown || k.w.isDown));
-    const kbBrake = Boolean(k && (k.down.isDown || k.s.isDown));
-    const kbLeft = Boolean(k && (k.left.isDown || k.a.isDown));
-    const kbRight = Boolean(k && (k.right.isDown || k.d.isDown));
-    const kbBoost = Boolean(k && (k.space.isDown || k.shift.isDown));
+    const kbThrottle =
+      this.pressedKeys.has('ArrowUp') || this.pressedKeys.has('KeyW');
+    const kbBrake =
+      this.pressedKeys.has('ArrowDown') || this.pressedKeys.has('KeyS');
+    const kbLeft =
+      this.pressedKeys.has('ArrowLeft') || this.pressedKeys.has('KeyA');
+    const kbRight =
+      this.pressedKeys.has('ArrowRight') || this.pressedKeys.has('KeyD');
+    const kbBoost =
+      this.pressedKeys.has('Space') ||
+      this.pressedKeys.has('ShiftLeft') ||
+      this.pressedKeys.has('ShiftRight');
 
     let steer: -1 | 0 | 1 = 0;
     if (kbLeft && !kbRight) steer = -1;
@@ -598,14 +522,66 @@ export class CarRaceScene extends Phaser.Scene {
       }
     }
 
-    this.localPred.x = Math.max(
-      24,
-      Math.min(this.track.worldWidth - 24, this.localPred.x)
-    );
-    this.localPred.y = Math.max(
-      24,
-      Math.min(this.track.worldHeight - 24, this.localPred.y)
-    );
+    // Outer barrier bounce + spark burst + camera shake
+    const minBound = 24;
+    const maxX = this.track.worldWidth - 24;
+    const maxY = this.track.worldHeight - 24;
+    let hitBarrier = false;
+
+    if (this.localPred.x < minBound) {
+      this.localPred.x = minBound;
+      hitBarrier = true;
+    } else if (this.localPred.x > maxX) {
+      this.localPred.x = maxX;
+      hitBarrier = true;
+    }
+    if (this.localPred.y < minBound) {
+      this.localPred.y = minBound;
+      hitBarrier = true;
+    } else if (this.localPred.y > maxY) {
+      this.localPred.y = maxY;
+      hitBarrier = true;
+    }
+
+    if (hitBarrier && Math.abs(this.localPred.speed) > 90) {
+      this.localPred.speed *= 0.55;
+      this.triggerImpact(this.localPred.x, this.localPred.y, 6);
+    }
+
+    // Vehicle-to-vehicle collision sparks & local push
+    const minCarDist = 34;
+    for (const [id, other] of this.serverVehicles.entries()) {
+      if (id === this.room.sessionId) continue;
+      const dx = this.localPred.x - other.x;
+      const dy = this.localPred.y - other.y;
+      const dist = Math.hypot(dx, dy);
+      if (dist > 0 && dist < minCarDist) {
+        const nx = dx / dist;
+        const ny = dy / dist;
+        const overlap = minCarDist - dist;
+        this.localPred.x += nx * overlap * 0.5;
+        this.localPred.y += ny * overlap * 0.5;
+        this.localPred.speed *= 0.88;
+        this.triggerImpact(
+          (this.localPred.x + other.x) * 0.5,
+          (this.localPred.y + other.y) * 0.5,
+          4.5
+        );
+      }
+    }
+
+    // Tire / drift smoke when steering hard at speed or off-track
+    this.smokeAccumulator += dt;
+    if (
+      this.smokeAccumulator >= 0.045 &&
+      Math.abs(this.localPred.speed) > 150 &&
+      (Math.abs(input.steer) > 0 || !onTrack)
+    ) {
+      this.smokeAccumulator = 0;
+      const backX = this.localPred.x - Math.cos(this.localPred.angle) * 16;
+      const backZ = this.localPred.y - Math.sin(this.localPred.angle) * 16;
+      this.particles.emitSmoke(backX, 2, backZ);
+    }
 
     // Gentle reconciliation with authoritative server state
     if (serverLocal) {
@@ -621,28 +597,25 @@ export class CarRaceScene extends Phaser.Scene {
         this.localPred.boostFuel = serverLocal.boostFuel;
       } else {
         const blend = 1 - Math.exp(-8 * dt);
-        this.localPred.x = Phaser.Math.Linear(
-          this.localPred.x,
-          serverLocal.x,
-          blend
-        );
-        this.localPred.y = Phaser.Math.Linear(
-          this.localPred.y,
-          serverLocal.y,
-          blend
-        );
+        this.localPred.x = lerp(this.localPred.x, serverLocal.x, blend);
+        this.localPred.y = lerp(this.localPred.y, serverLocal.y, blend);
         this.localPred.angle = lerpAngle(
           this.localPred.angle,
           serverLocal.angle,
           blend
         );
-        this.localPred.boostFuel = Phaser.Math.Linear(
+        this.localPred.boostFuel = lerp(
           this.localPred.boostFuel,
           serverLocal.boostFuel,
           blend
         );
       }
     }
+  }
+
+  private triggerImpact(x: number, z: number, shakeAmount: number): void {
+    this.cameraShake = Math.min(10, Math.max(this.cameraShake, shakeAmount));
+    this.particles.emitSparks(x, 6, z, 10);
   }
 
   private snapLocalToServer(): void {
@@ -657,44 +630,121 @@ export class CarRaceScene extends Phaser.Scene {
     this.localPred.isBoosting = false;
   }
 
-  private updateVisuals(dt: number): void {
+  private updateVisuals(input: Omit<PlayerInput, 'seq'>, dt: number): void {
     const remoteAlpha = 1 - Math.exp(-14 * dt);
 
     for (const [id, visual] of this.visuals.entries()) {
       const snap = this.serverVehicles.get(id);
       if (!snap) continue;
 
+      let boosting = false;
+      let braking = false;
+      let steerVisual = 0;
+
       if (visual.isLocal && this.localPred.initialized) {
         visual.renderX = this.localPred.x;
-        visual.renderY = this.localPred.y;
+        visual.renderZ = this.localPred.y;
         visual.renderAngle = this.localPred.angle;
-        visual.flame.setVisible(
+        visual.renderSpeed = this.localPred.speed;
+        boosting =
           this.localPred.isBoosting ||
-            this.localPred.speed > this.physicsCfg.maxSpeed * 1.05
-        );
+          this.localPred.speed > this.physicsCfg.maxSpeed * 1.05;
+        braking = input.brake;
+        steerVisual = -input.steer * 0.32;
       } else {
-        visual.renderX = Phaser.Math.Linear(
-          visual.renderX,
-          snap.x,
-          remoteAlpha
-        );
-        visual.renderY = Phaser.Math.Linear(
-          visual.renderY,
-          snap.y,
-          remoteAlpha
-        );
+        visual.renderX = lerp(visual.renderX, snap.x, remoteAlpha);
+        visual.renderZ = lerp(visual.renderZ, snap.y, remoteAlpha);
         visual.renderAngle = lerpAngle(
           visual.renderAngle,
           snap.angle,
           remoteAlpha
         );
-        visual.flame.setVisible(snap.speed > this.physicsCfg.maxSpeed * 1.05);
+        visual.renderSpeed = lerp(visual.renderSpeed, snap.speed, remoteAlpha);
+        boosting = snap.speed > this.physicsCfg.maxSpeed * 1.05;
       }
 
-      visual.container.setPosition(visual.renderX, visual.renderY);
-      visual.container.setRotation(visual.renderAngle);
-      visual.label.setPosition(visual.renderX, visual.renderY - 26);
+      visual.mesh.root.position.set(visual.renderX, 0, visual.renderZ);
+      visual.mesh.root.rotation.y = -visual.renderAngle;
+
+      // Spin wheels proportional to speed
+      const wheelSpin = (visual.renderSpeed * dt) / 4.2;
+      for (const w of visual.mesh.wheels) {
+        w.rotation.y += wheelSpin;
+      }
+
+      // Steer front wheels
+      visual.mesh.frontLeftPivot.rotation.y = steerVisual;
+      visual.mesh.frontRightPivot.rotation.y = steerVisual;
+
+      // Brake taillight glow
+      visual.mesh.taillightMat.emissiveIntensity = braking ? 2.4 : 0.9;
+
+      // Exhaust nitro flames
+      for (const flame of visual.mesh.exhaustFlames) {
+        flame.visible = boosting;
+        if (boosting) {
+          const flicker = 0.85 + Math.random() * 0.45;
+          flame.scale.set(1, flicker, 1);
+        }
+      }
     }
+  }
+
+  private updateCamera(dt: number): void {
+    const localVisual = this.visuals.get(this.room.sessionId);
+    if (!localVisual) return;
+
+    const fx = Math.cos(localVisual.renderAngle);
+    const fz = Math.sin(localVisual.renderAngle);
+
+    const isBoosting =
+      this.localPred.isBoosting ||
+      localVisual.renderSpeed > this.physicsCfg.maxSpeed * 1.05;
+
+    // Dynamic FOV punch when boosting
+    const targetFov = isBoosting ? 74 : 62;
+    if (Math.abs(this.camera.fov - targetFov) > 0.1) {
+      this.camera.fov = lerp(this.camera.fov, targetFov, 1 - Math.exp(-8 * dt));
+      this.camera.updateProjectionMatrix();
+    }
+
+    const camDist = 110;
+    const camHeight = 52;
+    const lookAhead = 70;
+
+    const desiredPos = new THREE.Vector3(
+      localVisual.renderX - fx * camDist,
+      camHeight,
+      localVisual.renderZ - fz * camDist
+    );
+    const desiredTarget = new THREE.Vector3(
+      localVisual.renderX + fx * lookAhead,
+      8,
+      localVisual.renderZ + fz * lookAhead
+    );
+
+    if (!this.camInitialized) {
+      this.camPos.copy(desiredPos);
+      this.camTarget.copy(desiredTarget);
+      this.camInitialized = true;
+    } else {
+      const followAlpha = 1 - Math.exp(-10 * dt);
+      this.camPos.lerp(desiredPos, followAlpha);
+      this.camTarget.lerp(desiredTarget, followAlpha);
+    }
+
+    this.camera.position.copy(this.camPos);
+
+    if (this.cameraShake > 0.05) {
+      this.camera.position.x += (Math.random() - 0.5) * this.cameraShake;
+      this.camera.position.y += (Math.random() - 0.5) * this.cameraShake;
+      this.camera.position.z += (Math.random() - 0.5) * this.cameraShake;
+      this.cameraShake *= Math.exp(-12 * dt);
+    } else {
+      this.cameraShake = 0;
+    }
+
+    this.camera.lookAt(this.camTarget);
   }
 
   private computeLocalPosition(): number {
@@ -756,9 +806,46 @@ export class CarRaceScene extends Phaser.Scene {
     this.callbacks.onHudUpdate(hud);
   }
 
-  private cleanup(): void {
+  private readonly loop = (now: number): void => {
+    if (this.isDestroyed) return;
+    this.rafId = requestAnimationFrame(this.loop);
+
+    const deltaMs = now - this.lastFrameTime;
+    this.lastFrameTime = now;
+    const dt = Math.min(Math.max(deltaMs, 0), 50) / 1000;
+    this.elapsedTime += dt;
+
+    const input = this.sampleInput();
+    if (this.phase === 'racing') {
+      this.maybeSendInput(now, input);
+      this.stepLocalPrediction(input, dt);
+    } else {
+      this.snapLocalToServer();
+    }
+
+    // Animate 3D boost pads
+    for (const pad of this.boostPads) {
+      pad.chevron.position.y = 2.5 + Math.sin(this.elapsedTime * 5) * 1.1;
+      const s = 1 + Math.sin(this.elapsedTime * 4) * 0.08;
+      pad.ring.scale.set(s, s, 1);
+    }
+
+    this.updateVisuals(input, dt);
+    this.particles.update(dt);
+    this.updateCamera(dt);
+    this.emitHud(false, now);
+
+    this.renderer.render(this.scene, this.camera);
+  };
+
+  destroy(): void {
     if (this.isDestroyed) return;
     this.isDestroyed = true;
+
+    cancelAnimationFrame(this.rafId);
+    this.resizeObserver.disconnect();
+    window.removeEventListener('keydown', this.handleKeyDown);
+    window.removeEventListener('keyup', this.handleKeyUp);
 
     for (const unsub of this.unsubHandlers) {
       try {
@@ -767,8 +854,31 @@ export class CarRaceScene extends Phaser.Scene {
         // Ignore room teardown errors
       }
     }
-    this.unsubHandlers = [];
+    this.unsubHandlers.length = 0;
+
+    for (const visual of this.visuals.values()) {
+      this.scene.remove(visual.mesh.root);
+      visual.mesh.dispose();
+    }
     this.visuals.clear();
     this.serverVehicles.clear();
+
+    this.particles.dispose();
+
+    this.scene.traverse((obj) => {
+      if (obj instanceof THREE.Mesh) {
+        obj.geometry.dispose();
+        if (Array.isArray(obj.material)) {
+          obj.material.forEach((m) => m.dispose());
+        } else {
+          obj.material.dispose();
+        }
+      }
+    });
+
+    this.renderer.dispose();
+    if (this.renderer.domElement.parentNode === this.container) {
+      this.container.removeChild(this.renderer.domElement);
+    }
   }
 }
