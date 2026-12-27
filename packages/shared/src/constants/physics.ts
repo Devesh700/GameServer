@@ -15,6 +15,9 @@ export interface VehiclePhysicsConfig {
   brakeDeceleration: number;
   friction: number;
   turnRateRad: number;
+  steerRampRate: number;
+  lateralGrip: number;
+  driftLateralGrip: number;
   offTrackMultiplier: number;
   boostMultiplier: number;
   boostDrainPerSec: number;
@@ -28,12 +31,15 @@ export interface VehiclePhysicsConfig {
 
 export const VEHICLE_PHYSICS: Record<GameSlug, VehiclePhysicsConfig> = {
   'car-race': {
-    maxSpeed: 420,
-    reverseMaxSpeed: 140,
-    acceleration: 340,
-    brakeDeceleration: 480,
-    friction: 160,
-    turnRateRad: 3.1,
+    maxSpeed: 620,
+    reverseMaxSpeed: 160,
+    acceleration: 480,
+    brakeDeceleration: 620,
+    friction: 175,
+    turnRateRad: 2.85,
+    steerRampRate: 6.5,
+    lateralGrip: 10.5,
+    driftLateralGrip: 2.4,
     offTrackMultiplier: 0.55,
     boostMultiplier: 1.38,
     boostDrainPerSec: 35,
@@ -45,12 +51,15 @@ export const VEHICLE_PHYSICS: Record<GameSlug, VehiclePhysicsConfig> = {
     miniTurboBoostMultiplier: 1.25
   },
   'motor-race': {
-    maxSpeed: 500,
-    reverseMaxSpeed: 110,
-    acceleration: 430,
-    brakeDeceleration: 540,
-    friction: 140,
-    turnRateRad: 3.7,
+    maxSpeed: 700,
+    reverseMaxSpeed: 120,
+    acceleration: 580,
+    brakeDeceleration: 680,
+    friction: 155,
+    turnRateRad: 3.35,
+    steerRampRate: 7.5,
+    lateralGrip: 11.5,
+    driftLateralGrip: 2.8,
     offTrackMultiplier: 0.48,
     boostMultiplier: 1.45,
     boostDrainPerSec: 40,
@@ -62,3 +71,19 @@ export const VEHICLE_PHYSICS: Record<GameSlug, VehiclePhysicsConfig> = {
     miniTurboBoostMultiplier: 1.3
   }
 };
+
+export function speedToKmh(speed: number, slug: GameSlug): number {
+  const topKmh = slug === 'motor-race' ? 295 : 260;
+  const maxSpeed = VEHICLE_PHYSICS[slug].maxSpeed;
+  return Math.round((Math.abs(speed) / maxSpeed) * topKmh);
+}
+
+export function getGear(speed: number, maxSpeed: number): number {
+  const ratio = Math.min(1, Math.abs(speed) / Math.max(1, maxSpeed));
+  if (ratio < 0.16) return 1;
+  if (ratio < 0.34) return 2;
+  if (ratio < 0.52) return 3;
+  if (ratio < 0.7) return 4;
+  if (ratio < 0.86) return 5;
+  return 6;
+}

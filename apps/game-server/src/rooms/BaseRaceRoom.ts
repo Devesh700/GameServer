@@ -76,6 +76,12 @@ function pointToSegmentDistSq(p: Vec2, a: Vec2, b: Vec2): number {
   return closestPointOnSegment(p, a, b).distSq;
 }
 
+interface VehicleKinematics {
+  vx: number;
+  vy: number;
+  steerSmoothed: number;
+}
+
 export abstract class BaseRaceRoom extends Room<RaceState> {
   protected abstract readonly gameSlug: GameSlug;
 
@@ -84,6 +90,7 @@ export abstract class BaseRaceRoom extends Room<RaceState> {
   private players = new Map<string, PlayerRuntime>();
   private bots = new Map<string, BotRuntime>();
   private miniTurboTimers = new Map<string, number>();
+  private kinematics = new Map<string, VehicleKinematics>();
   private botFillTimer: ReturnType<typeof setTimeout> | null = null;
   private countdownTimer: ReturnType<typeof setInterval> | null = null;
   private raceStartedAt: Date | null = null;
@@ -202,6 +209,8 @@ export abstract class BaseRaceRoom extends Room<RaceState> {
 
     this.state.vehicles.delete(client.sessionId);
     this.players.delete(client.sessionId);
+    this.kinematics.delete(client.sessionId);
+    this.miniTurboTimers.delete(client.sessionId);
 
     if (this.players.size === 0) {
       this.clearTimers();
@@ -398,6 +407,7 @@ export abstract class BaseRaceRoom extends Room<RaceState> {
       vehicle.isDrifting = false;
       vehicle.driftCharge = 0;
       this.miniTurboTimers.delete(vehicle.sessionId);
+      this.kinematics.set(vehicle.sessionId, { vx: 0, vy: 0, steerSmoothed: 0 });
 
       const player = this.players.get(vehicle.sessionId);
       if (player) {
@@ -514,6 +524,11 @@ export abstract class BaseRaceRoom extends Room<RaceState> {
 
     if (bounced) {
       vehicle.speed *= 0.65;
+      const kin = this.kinematics.get(vehicle.sessionId);
+      if (kin) {
+        kin.vx *= 0.65;
+        kin.vy *= 0.65;
+      }
     }
   }
 
@@ -585,6 +600,17 @@ export abstract class BaseRaceRoom extends Room<RaceState> {
             -phys.reverseMaxSpeed,
             Math.min(phys.maxSpeed * phys.boostMultiplier, bForward * 0.88)
           );
+
+          const kinA = this.kinematics.get(a.sessionId);
+          if (kinA) {
+            kinA.vx = vax * 0.88;
+            kinA.vy = vay * 0.88;
+          }
+          const kinB = this.kinematics.get(b.sessionId);
+          if (kinB) {
+            kinB.vx = vbx * 0.88;
+            kinB.vy = vby * 0.88;
+          }
         }
       }
     }
@@ -615,10 +641,39 @@ export abstract class BaseRaceRoom extends Room<RaceState> {
     const onTrack = this.isOnTrack(vehicle.x, vehicle.y);
     const surfaceMult = onTrack ? 1 : phys.offTrackMultiplier;
 
+    let kin = this.kinematics.get(vehicle.sessionId);
+    if (!kin) {
+      kin = {
+        vx: Math.cos(vehicle.angle) * vehicle.speed,
+        vy: Math.sin(vehicle.angle) * vehicle.speed,
+        steerSmoothed: 0
+      };
+      this.kinematics.set(vehicle.sessionId, kin);
+    }
+
+    // Progressive steering ramp (smooth buildup and faster return to center)
+    const rampRate = input.steer === 0 ? phys.steerRampRate * 1.4 : phys.steerRampRate;
+    const steerDelta = input.steer - kin.steerSmoothed;
+    const maxStep = rampRate * dt;
+    if (Math.abs(steerDelta) <= maxStep) {
+      kin.steerSmoothed = input.steer;
+    } else {
+      kin.steerSmoothed += Math.sign(steerDelta) * maxStep;
+    }
+
+    // Decompose current velocity into forward & lateral components
+    let fx = Math.cos(vehicle.angle);
+    let fy = Math.sin(vehicle.angle);
+    let rx = -fy;
+    let ry = fx;
+
+    let forwardSpeed = kin.vx * fx + kin.vy * fy;
+    let lateralSpeed = kin.vx * rx + kin.vy * ry;
+
     const wantsDrift = Boolean(input.drift) || (input.brake && input.steer !== 0);
     const canDrift =
       wantsDrift &&
-      vehicle.speed >= phys.maxSpeed * 0.35 &&
+      forwardSpeed >= phys.maxSpeed * 0.35 &&
       (input.steer !== 0 || vehicle.isDrifting);
 
     if (canDrift) {
@@ -628,7 +683,7 @@ export abstract class BaseRaceRoom extends Room<RaceState> {
     } else if (vehicle.isDrifting) {
       if (vehicle.driftCharge >= phys.miniTurboThreshold) {
         this.miniTurboTimers.set(vehicle.sessionId, 0.9);
-        vehicle.speed = Math.max(vehicle.speed, phys.maxSpeed * phys.miniTurboBoostMultiplier);
+        forwardSpeed = Math.max(forwardSpeed, phys.maxSpeed * phys.miniTurboBoostMultiplier);
       }
       vehicle.isDrifting = false;
       vehicle.driftCharge = 0;
@@ -657,45 +712,70 @@ export abstract class BaseRaceRoom extends Room<RaceState> {
     const driftSpeedMult = vehicle.isDrifting && boostMult === 1 ? phys.driftSpeedRetention : 1;
     const effectiveMaxSpeed = phys.maxSpeed * surfaceMult * boostMult * driftSpeedMult;
 
+    // Torque curve: punchy low-end acceleration, smooth high-speed build-up
+    const speedFactor = Math.min(1, Math.abs(forwardSpeed) / Math.max(1, effectiveMaxSpeed));
+    const torqueScale = 1.25 - 0.55 * speedFactor;
+
     if (vehicle.isDrifting) {
-      // Maintain momentum while sliding through the turn
       const targetDriftSpeed = phys.maxSpeed * surfaceMult * phys.driftSpeedRetention;
-      if (vehicle.speed < targetDriftSpeed && input.throttle) {
-        vehicle.speed += phys.acceleration * 0.85 * dt;
-      } else if (vehicle.speed > effectiveMaxSpeed) {
-        vehicle.speed = Math.max(effectiveMaxSpeed, vehicle.speed - phys.friction * 0.7 * dt);
+      if (forwardSpeed < targetDriftSpeed && input.throttle) {
+        forwardSpeed += phys.acceleration * 0.85 * torqueScale * dt;
+      } else if (forwardSpeed > effectiveMaxSpeed) {
+        forwardSpeed = Math.max(effectiveMaxSpeed, forwardSpeed - phys.friction * 0.7 * dt);
       }
     } else if (input.throttle) {
-      vehicle.speed += phys.acceleration * boostMult * dt;
+      forwardSpeed += phys.acceleration * boostMult * torqueScale * dt;
     } else if (input.brake) {
-      if (vehicle.speed > 0) {
-        vehicle.speed -= phys.brakeDeceleration * dt;
+      if (forwardSpeed > 0) {
+        forwardSpeed -= phys.brakeDeceleration * dt;
       } else {
-        vehicle.speed -= phys.acceleration * 0.6 * dt;
+        forwardSpeed -= phys.acceleration * 0.6 * dt;
       }
     } else {
-      if (vehicle.speed > 0) {
-        vehicle.speed = Math.max(0, vehicle.speed - phys.friction * dt);
-      } else if (vehicle.speed < 0) {
-        vehicle.speed = Math.min(0, vehicle.speed + phys.friction * dt);
+      if (forwardSpeed > 0) {
+        forwardSpeed = Math.max(0, forwardSpeed - phys.friction * dt);
+      } else if (forwardSpeed < 0) {
+        forwardSpeed = Math.min(0, forwardSpeed + phys.friction * dt);
       }
     }
 
-    if (!onTrack && vehicle.speed > effectiveMaxSpeed) {
-      vehicle.speed = Math.max(effectiveMaxSpeed, vehicle.speed - phys.friction * 2.2 * dt);
+    if (!onTrack && forwardSpeed > effectiveMaxSpeed) {
+      forwardSpeed = Math.max(effectiveMaxSpeed, forwardSpeed - phys.friction * 2.2 * dt);
     }
 
-    vehicle.speed = Math.max(-phys.reverseMaxSpeed, Math.min(effectiveMaxSpeed, vehicle.speed));
+    forwardSpeed = Math.max(-phys.reverseMaxSpeed, Math.min(effectiveMaxSpeed, forwardSpeed));
 
-    const speedRatio = Math.min(1, Math.abs(vehicle.speed) / 90);
-    const turnDir = vehicle.speed >= 0 ? 1 : -1;
+    // Speed-sensitive turn rate (zero turn when stopped, high-speed stability)
+    const speedRatio = Math.min(1, Math.abs(forwardSpeed) / 110);
+    const highSpeedStability = 1 - 0.25 * Math.min(1, Math.abs(forwardSpeed) / phys.maxSpeed);
+    const turnDir = forwardSpeed >= -5 ? 1 : -1;
     const turnMult = vehicle.isDrifting ? phys.driftTurnMultiplier : 1;
     vehicle.angle = normalizeAngle(
-      vehicle.angle + input.steer * phys.turnRateRad * turnMult * speedRatio * turnDir * dt
+      vehicle.angle +
+        kin.steerSmoothed *
+          phys.turnRateRad *
+          turnMult *
+          speedRatio *
+          highSpeedStability *
+          turnDir *
+          dt
     );
 
-    vehicle.x += Math.cos(vehicle.angle) * vehicle.speed * dt;
-    vehicle.y += Math.sin(vehicle.angle) * vehicle.speed * dt;
+    // Recompute basis after turning & apply lateral grip (high normal grip, lower drift grip)
+    fx = Math.cos(vehicle.angle);
+    fy = Math.sin(vehicle.angle);
+    rx = -fy;
+    ry = fx;
+
+    const grip = (vehicle.isDrifting ? phys.driftLateralGrip : phys.lateralGrip) * (onTrack ? 1 : 0.75);
+    lateralSpeed *= Math.exp(-grip * dt);
+
+    kin.vx = fx * forwardSpeed + rx * lateralSpeed;
+    kin.vy = fy * forwardSpeed + ry * lateralSpeed;
+
+    vehicle.speed = forwardSpeed;
+    vehicle.x += kin.vx * dt;
+    vehicle.y += kin.vy * dt;
   }
 
   protected onAfterVehicleStep(_vehicle: VehicleSchema, _dt: number): void {
