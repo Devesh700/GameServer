@@ -1,5 +1,5 @@
 import type { Room } from 'colyseus.js';
-import type { RaceFinishedEvent, RoomPhase } from '@gamehub/shared';
+import type { GameMode, MapId, RaceFinishedEvent, RoomPhase } from '@gamehub/shared';
 import type { TouchInputState } from '@/components/TouchControls';
 
 export interface MotorRaceHudState {
@@ -32,6 +32,8 @@ export interface MotorRaceCallbacks {
 export interface MountMotorRaceOptions {
   container: HTMLDivElement;
   room: Room;
+  mapId?: MapId;
+  mode?: GameMode;
   touchInputRef?: { current: TouchInputState };
   callbacks?: MotorRaceCallbacks;
 }

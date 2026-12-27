@@ -2,18 +2,21 @@ import * as THREE from 'three';
 import type { Room } from 'colyseus.js';
 import {
   getGear,
+  getTrackConfig,
   LAPS_TO_WIN,
   speedToKmh,
-  TRACKS,
   VEHICLE_PHYSICS,
+  type MapId,
   type PlayerInput,
   type RaceFinishedEvent,
   type RoomPhase,
+  type TrackConfig,
   type Vec2,
   type VehicleStateSnapshot
 } from '@gamehub/shared';
 import type { TouchInputState } from '@/components/TouchControls';
 import { createBike3D, type Bike3DVisual } from './bike3d';
+import { createEnvironmentMap } from './envMap';
 import { ParticleSystem3D } from './particles3d';
 import { buildMotorTrack3D, type Track3DHandle } from './track3d';
 import {
@@ -53,11 +56,16 @@ interface RacerRuntime {
   finishTimeMs: number;
 }
 
-const TRACK = TRACKS['motor-race'];
 const PHYSICS = VEHICLE_PHYSICS['motor-race'];
 const HUD_EMIT_INTERVAL_MS = 100;
 const INPUT_SEND_INTERVAL_MS = 40;
 const MIN_INPUT_INTERVAL_MS = 20;
+
+const MAP_SKY_HEX: Record<MapId, number> = {
+  'coastal-highway': 0xcbb9a4,
+  'alpine-pass': 0xbccbd9,
+  'city-circuit': 0xa89d94
+};
 
 function normalizeAngle(angle: number): number {
   let a = angle;
@@ -99,30 +107,19 @@ function closestPointOnSegment(
   return { x: projX, y: projY, distSq: distX * distX + distY * distY };
 }
 
-function isPointOnTrack(x: number, y: number): boolean {
-  const waypoints = TRACK.waypoints;
-  if (waypoints.length < 2) return true;
-  const halfRoadSq = (TRACK.roadWidth / 2) * (TRACK.roadWidth / 2);
-  const pos = { x, y };
-  for (let i = 0; i < waypoints.length; i++) {
-    const a = waypoints[i];
-    const b = waypoints[(i + 1) % waypoints.length];
-    if (closestPointOnSegment(pos, a, b).distSq <= halfRoadSq) {
-      return true;
-    }
-  }
-  return false;
-}
-
 export class MotorRaceEngine {
   private readonly container: HTMLDivElement;
   private readonly room: Room;
   private readonly touchInputRef?: { current: TouchInputState };
   private readonly callbacks?: MotorRaceCallbacks;
+  private readonly mapId: MapId;
+  private readonly track: TrackConfig;
 
   private readonly scene: THREE.Scene;
   private readonly camera: THREE.PerspectiveCamera;
   private readonly renderer: THREE.WebGLRenderer;
+  private readonly dirLight: THREE.DirectionalLight;
+  private readonly envRT: THREE.WebGLRenderTarget;
   private readonly track3d: Track3DHandle;
   private readonly particles: ParticleSystem3D;
   private readonly resizeObserver: ResizeObserver;
@@ -134,6 +131,7 @@ export class MotorRaceEngine {
   private phase: RoomPhase = 'waiting';
   private countdown = 0;
   private elapsedMs = 0;
+  private totalLaps: number;
 
   private rafId = 0;
   private lastFrameMs = 0;
@@ -158,14 +156,26 @@ export class MotorRaceEngine {
     this.touchInputRef = options.touchInputRef;
     this.callbacks = options.callbacks;
 
+    const rawState = (this.room.state as unknown as Record<string, unknown>) ?? {};
+    const stateMapId = typeof rawState.mapId === 'string' ? (rawState.mapId as MapId) : undefined;
+    this.mapId = options.mapId ?? stateMapId ?? 'alpine-pass';
+    this.track = getTrackConfig(this.mapId, 'motor-race');
+    this.totalLaps =
+      typeof rawState.totalLaps === 'number'
+        ? rawState.totalLaps
+        : options.mode === 'sprint'
+          ? 1
+          : LAPS_TO_WIN;
+
     const width = Math.max(320, this.container.clientWidth || 960);
     const height = Math.max(240, this.container.clientHeight || 600);
 
+    const skyColor = MAP_SKY_HEX[this.mapId] ?? 0xbccbd9;
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0xc2b29f);
-    this.scene.fog = new THREE.FogExp2(0xc2b29f, 0.00048);
+    this.scene.background = new THREE.Color(skyColor);
+    this.scene.fog = new THREE.FogExp2(skyColor, 0.00042);
 
-    this.camera = new THREE.PerspectiveCamera(60, width / height, 1, 2800);
+    this.camera = new THREE.PerspectiveCamera(60, width / height, 1, 3200);
 
     this.renderer = new THREE.WebGLRenderer({
       antialias: true,
@@ -173,18 +183,34 @@ export class MotorRaceEngine {
     });
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.05;
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     this.renderer.setSize(width, height);
     this.container.appendChild(this.renderer.domElement);
 
-    const hemi = new THREE.HemisphereLight(0xcce0f5, 0x4c483d, 1.05);
+    // Procedural PMREM environment reflections
+    this.envRT = createEnvironmentMap(this.renderer, this.mapId);
+    this.scene.environment = this.envRT.texture;
+
+    const hemi = new THREE.HemisphereLight(0xd8e8f8, 0x4c483d, 0.95);
     this.scene.add(hemi);
 
-    const dirLight = new THREE.DirectionalLight(0xffdcb4, 1.85);
-    dirLight.position.set(950, 420, 320);
-    this.scene.add(dirLight);
+    this.dirLight = new THREE.DirectionalLight(0xffe0ba, 1.85);
+    this.dirLight.position.set(850, 240, 320);
+    this.dirLight.castShadow = true;
+    this.dirLight.shadow.mapSize.set(1024, 1024);
+    this.dirLight.shadow.camera.near = 10;
+    this.dirLight.shadow.camera.far = 750;
+    this.dirLight.shadow.camera.left = -180;
+    this.dirLight.shadow.camera.right = 180;
+    this.dirLight.shadow.camera.top = 180;
+    this.dirLight.shadow.camera.bottom = -180;
+    this.dirLight.shadow.bias = -0.0005;
+    this.scene.add(this.dirLight);
+    this.scene.add(this.dirLight.target);
 
-    this.track3d = buildMotorTrack3D();
+    this.track3d = buildMotorTrack3D(this.track, this.mapId);
     this.scene.add(this.track3d.group);
 
     this.particles = new ParticleSystem3D(200, 150, 30);
@@ -197,12 +223,25 @@ export class MotorRaceEngine {
     window.addEventListener('keyup', this.handleKeyUp);
 
     this.bindRoomEvents();
-    this.syncFromRoomState(
-      (this.room.state as unknown as Record<string, unknown>) ?? {}
-    );
+    this.syncFromRoomState(rawState);
 
     this.lastFrameMs = performance.now();
     this.rafId = requestAnimationFrame(this.loop);
+  }
+
+  private isPointOnTrack(x: number, y: number): boolean {
+    const waypoints = this.track.waypoints;
+    if (waypoints.length < 2) return true;
+    const halfRoadSq = (this.track.roadWidth / 2) * (this.track.roadWidth / 2);
+    const pos = { x, y };
+    for (let i = 0; i < waypoints.length; i++) {
+      const a = waypoints[i];
+      const b = waypoints[(i + 1) % waypoints.length];
+      if (closestPointOnSegment(pos, a, b).distSq <= halfRoadSq) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private handleResize(): void {
@@ -264,6 +303,9 @@ export class MotorRaceEngine {
     }
     if (typeof state.elapsedMs === 'number') {
       this.elapsedMs = state.elapsedMs;
+    }
+    if (typeof state.totalLaps === 'number' && state.totalLaps > 0) {
+      this.totalLaps = state.totalLaps;
     }
 
     const vehicles = state.vehicles as
@@ -468,7 +510,6 @@ export class MotorRaceEngine {
           now < this.boostPadFlashUntil ||
           now < this.miniTurboUntil;
 
-        // Weight transfer: wheelie lift on hard accel/nitro, front dive on braking
         const accelDelta = (racer.speed - prevSpeed) / dt;
         if (racer.isBoosting) {
           targetPitch = 0.14;
@@ -493,7 +534,6 @@ export class MotorRaceEngine {
         targetPitch = clamp((racer.speed - prevSpeed) * 0.001, -0.09, 0.1);
       }
 
-      // Progressive knee-down lean + rear-wheel power-slide slip + pitch weight transfer
       const maxLeanRad = racer.isDrifting ? 0.68 : 0.52;
       racer.lean = lerp(racer.lean, targetLean, Math.min(1, dt * 11));
       racer.pitch = lerp(racer.pitch, targetPitch, Math.min(1, dt * 10));
@@ -541,10 +581,9 @@ export class MotorRaceEngine {
     dt: number,
     now: number
   ): void {
-    const onTrack = isPointOnTrack(racer.x, racer.y);
+    const onTrack = this.isPointOnTrack(racer.x, racer.y);
     const surfaceMult = onTrack ? 1 : PHYSICS.offTrackMultiplier;
 
-    // Progressive steering ramp
     const rampRate =
       input.steer === 0 ? PHYSICS.steerRampRate * 1.4 : PHYSICS.steerRampRate;
     const steerDelta = input.steer - racer.steerSmoothed;
@@ -555,7 +594,6 @@ export class MotorRaceEngine {
       racer.steerSmoothed += Math.sign(steerDelta) * maxStep;
     }
 
-    // Decompose velocity into forward & lateral components
     let fx = Math.cos(racer.angle);
     let fy = Math.sin(racer.angle);
     let rx = -fy;
@@ -564,7 +602,6 @@ export class MotorRaceEngine {
     let forwardSpeed = racer.vx * fx + racer.vy * fy;
     let lateralSpeed = racer.vx * rx + racer.vy * ry;
 
-    // Drift / Power-Slide state
     const wantsDrift =
       Boolean(input.drift) || (input.brake && input.steer !== 0);
     const canDrift =
@@ -610,7 +647,6 @@ export class MotorRaceEngine {
     const effectiveMaxSpeed =
       PHYSICS.maxSpeed * surfaceMult * boostMult * driftSpeedMult;
 
-    // Torque curve: punchy low-end acceleration, smooth high-speed build-up
     const speedFactor = Math.min(
       1,
       Math.abs(forwardSpeed) / Math.max(1, effectiveMaxSpeed)
@@ -653,7 +689,6 @@ export class MotorRaceEngine {
 
     forwardSpeed = clamp(forwardSpeed, -PHYSICS.reverseMaxSpeed, effectiveMaxSpeed);
 
-    // Speed-sensitive turn rate with ~25% high-speed understeer unless drifting
     const speedRatio = Math.min(1, Math.abs(forwardSpeed) / 110);
     const highSpeedStability = racer.isDrifting
       ? 1
@@ -671,7 +706,6 @@ export class MotorRaceEngine {
           dt
     );
 
-    // Recompute basis & apply lateral grip (high normal grip, lower drift grip)
     fx = Math.cos(racer.angle);
     fy = Math.sin(racer.angle);
     rx = -fy;
@@ -689,17 +723,16 @@ export class MotorRaceEngine {
     racer.x += racer.vx * dt;
     racer.y += racer.vy * dt;
 
-    // Outer barrier corridor clamp (matching BaseRaceRoom.applyOuterBarrier)
     let bounced = false;
-    const maxCorridorDist = TRACK.roadWidth / 2 + 75;
-    if (TRACK.waypoints.length >= 2) {
+    const maxCorridorDist = this.track.roadWidth / 2 + 75;
+    if (this.track.waypoints.length >= 2) {
       const pos = { x: racer.x, y: racer.y };
       let bestDistSq = Infinity;
       let bestProjX = racer.x;
       let bestProjY = racer.y;
-      for (let i = 0; i < TRACK.waypoints.length; i++) {
-        const a = TRACK.waypoints[i];
-        const b = TRACK.waypoints[(i + 1) % TRACK.waypoints.length];
+      for (let i = 0; i < this.track.waypoints.length; i++) {
+        const a = this.track.waypoints[i];
+        const b = this.track.waypoints[(i + 1) % this.track.waypoints.length];
         const hit = closestPointOnSegment(pos, a, b);
         if (hit.distSq < bestDistSq) {
           bestDistSq = hit.distSq;
@@ -719,12 +752,12 @@ export class MotorRaceEngine {
 
     if (
       racer.x < 24 ||
-      racer.x > TRACK.worldWidth - 24 ||
+      racer.x > this.track.worldWidth - 24 ||
       racer.y < 24 ||
-      racer.y > TRACK.worldHeight - 24
+      racer.y > this.track.worldHeight - 24
     ) {
-      racer.x = clamp(racer.x, 24, TRACK.worldWidth - 24);
-      racer.y = clamp(racer.y, 24, TRACK.worldHeight - 24);
+      racer.x = clamp(racer.x, 24, this.track.worldWidth - 24);
+      racer.y = clamp(racer.y, 24, this.track.worldHeight - 24);
       bounced = true;
     }
 
@@ -739,9 +772,8 @@ export class MotorRaceEngine {
       }
     }
 
-    // Nitro pads
     const vehicleRadius = 14;
-    for (const pad of TRACK.boostPads) {
+    for (const pad of this.track.boostPads) {
       const dx = racer.x - pad.x;
       const dy = racer.y - pad.y;
       const hitR = pad.radius + vehicleRadius;
@@ -755,7 +787,6 @@ export class MotorRaceEngine {
       }
     }
 
-    // Highway obstacle cones
     if (now - this.lastObstacleHitAt >= 1200) {
       for (const obs of HIGHWAY_OBSTACLES) {
         const dx = racer.x - obs.x;
@@ -773,7 +804,6 @@ export class MotorRaceEngine {
       }
     }
 
-    // Bike-to-bike impact sparks & camera shake
     if (now - this.lastBumpAt >= 450) {
       for (const other of this.racers.values()) {
         if (other.sessionId === racer.sessionId) continue;
@@ -802,7 +832,6 @@ export class MotorRaceEngine {
     const fz = Math.sin(local.angle);
     const speedRatio = clamp(Math.abs(local.speed) / PHYSICS.maxSpeed, 0, 1.35);
 
-    // Smooth FOV & exponential chase camera damping
     const targetFov = local.isBoosting
       ? 78
       : 60 + Math.min(1, speedRatio) * 12;
@@ -846,6 +875,11 @@ export class MotorRaceEngine {
 
     this.camera.lookAt(this.camLook);
 
+    // Move directional sun shadow frustum with the player's bike
+    this.dirLight.position.set(local.x + 150, 220, local.y - 110);
+    this.dirLight.target.position.set(local.x, 0, local.y);
+    this.dirLight.target.updateMatrixWorld();
+
     if (local.isBoosting || Math.abs(local.speed) > PHYSICS.maxSpeed * 0.85) {
       this.streakAccum += dt;
       const interval = local.isBoosting ? 0.022 : 0.055;
@@ -873,7 +907,7 @@ export class MotorRaceEngine {
         return b.checkpointIndex - a.checkpointIndex;
       }
       const nextCp =
-        TRACK.checkpoints[a.checkpointIndex % TRACK.checkpoints.length];
+        this.track.checkpoints[a.checkpointIndex % this.track.checkpoints.length];
       if (!nextCp) return 0;
       return (
         Math.hypot(a.x - nextCp.x, a.y - nextCp.y) -
@@ -894,7 +928,7 @@ export class MotorRaceEngine {
     const rawSpeed = local?.speed ?? 0;
     this.callbacks.onHudUpdate({
       lap: local?.lap ?? 1,
-      totalLaps: LAPS_TO_WIN,
+      totalLaps: this.totalLaps,
       position: this.computeLocalPosition(),
       totalRacers: Math.max(1, this.racers.size),
       speed: speedToKmh(rawSpeed, 'motor-race'),
@@ -927,6 +961,7 @@ export class MotorRaceEngine {
     }
     this.racers.clear();
 
+    this.envRT.dispose();
     this.particles.dispose();
     this.track3d.dispose();
     this.renderer.dispose();
