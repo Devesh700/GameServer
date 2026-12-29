@@ -7,9 +7,13 @@ import type {
   RoomPhase
 } from '@gamehub/shared';
 
+import type { GameSettings } from './settings';
+import type { CarSpec } from './physics/VehiclePhysics';
+
 export type TouchInputState = Omit<PlayerInput, 'seq'>;
 
 export type CameraMode = 'chase' | 'hood' | 'bumper' | 'overhead';
+export type WeatherMode = 'day' | 'dusk' | 'night' | 'rain';
 
 export interface CarRaceHudState {
   lap: number;
@@ -24,11 +28,22 @@ export interface CarRaceHudState {
   isDrifting?: boolean;
   driftCharge?: number;
   cameraMode?: CameraMode;
+  weather?: WeatherMode;
+  absActive?: boolean;
+  tcsActive?: boolean;
+  escActive?: boolean;
+  health?: number;
+  isWrecked?: boolean;
+  carName?: string;
 }
 
 export interface CarRaceControls {
   cycleCamera: () => CameraMode;
   setCameraMode: (mode: CameraMode) => void;
+  setWeather: (weather: WeatherMode) => void;
+  getSettings: () => GameSettings;
+  updateSettings: (patch: Partial<GameSettings>) => GameSettings;
+  setMuted?: (muted: boolean) => void;
 }
 
 export interface CarRaceCallbacks {
@@ -52,6 +67,8 @@ export interface CarRaceMountOptions {
   callbacks?: CarRaceCallbacks;
   mapId?: MapId;
   mode?: GameMode;
+  carId?: CarSpec['id'];
+  weather?: WeatherMode;
 }
 
 export interface ServerVehicleSnapshot {

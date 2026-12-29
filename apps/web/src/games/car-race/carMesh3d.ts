@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import type { CarSpec } from './physics/VehiclePhysics';
 
 export interface CarMesh3D {
   root: THREE.Group;
@@ -6,10 +7,15 @@ export interface CarMesh3D {
   wheels: THREE.Mesh[];
   frontLeftPivot: THREE.Group;
   frontRightPivot: THREE.Group;
+  wheelMounts: [THREE.Group, THREE.Group, THREE.Group, THREE.Group];
+  wheelBaseY: number;
   exhaustFlames: THREE.Mesh[];
   flameMat: THREE.MeshStandardMaterial;
   taillightMat: THREE.MeshStandardMaterial;
+  lightbarRed?: THREE.MeshStandardMaterial;
+  lightbarBlue?: THREE.MeshStandardMaterial;
   nameplate: THREE.Sprite;
+  applyDamage: (health01: number) => void;
   dispose: () => void;
 }
 
@@ -164,13 +170,23 @@ function parseColor(hex: string): number {
 export function createCarMesh3D(
   displayName: string,
   vehicleColor: string,
-  isLocal: boolean
+  isLocal: boolean,
+  carId: CarSpec['id'] = 'sports'
 ): CarMesh3D {
   const root = new THREE.Group();
   const bodyPivot = new THREE.Group();
   root.add(bodyPivot);
 
-  const bodyColor = parseColor(vehicleColor);
+  const isSuv = carId === 'suv';
+  const isSedan = carId === 'sedan';
+  const isPolice = carId === 'police';
+
+  const bodyColor = isPolice ? 0x0f172a : parseColor(vehicleColor);
+  const rideHeight = isSuv ? 2.2 : isSedan || isPolice ? 0.8 : 0;
+  const wheelRadius = isSuv ? 5.0 : 4.2;
+  const bodyHeight = isSuv ? 7.6 : isSedan || isPolice ? 6.0 : 5.4;
+  const cabinHeight = isSuv ? 6.2 : isSedan || isPolice ? 5.4 : 4.8;
+  const cabinLength = isSuv ? 22 : isSedan || isPolice ? 19 : 16;
 
   // PBR Clearcoat automotive paint
   const bodyMat = new THREE.MeshPhysicalMaterial({
@@ -293,29 +309,38 @@ export function createCarMesh3D(
 
   // Main Sculpted Chassis
   const lowerBody = new THREE.Mesh(
-    new THREE.BoxGeometry(38, 5.4, 19.2),
+    new THREE.BoxGeometry(38, bodyHeight, 19.2),
     bodyMat
   );
-  lowerBody.position.set(0, 5.1, 0);
+  lowerBody.position.set(0, 5.1 + rideHeight, 0);
   lowerBody.castShadow = true;
   bodyPivot.add(lowerBody);
 
-  // Low Front Splitter
+  // Low Front Splitter / SUV Skidplate / Police Push-Bar
   const splitter = new THREE.Mesh(
-    new THREE.BoxGeometry(6, 1.1, 20.6),
+    new THREE.BoxGeometry(isPolice ? 4.2 : 6, isSuv ? 2.0 : 1.1, 20.6),
     trimMat
   );
-  splitter.position.set(19.5, 2.5, 0);
+  splitter.position.set(19.5, 2.5 + rideHeight * 0.5, 0);
   splitter.castShadow = true;
   bodyPivot.add(splitter);
+
+  if (isPolice) {
+    const pushBar = new THREE.Mesh(
+      new THREE.BoxGeometry(2.2, 4.2, 13.5),
+      trimMat
+    );
+    pushBar.position.set(21.2, 4.8 + rideHeight, 0);
+    bodyPivot.add(pushBar);
+  }
 
   // Sloped Hood
   const hood = new THREE.Mesh(
     new THREE.BoxGeometry(13, 3.2, 18.0),
-    bodyMat
+    isPolice ? stripeMat : bodyMat
   );
-  hood.position.set(14.5, 4.9, 0);
-  hood.rotation.z = -0.17;
+  hood.position.set(14.5, 4.9 + rideHeight + (isSuv ? 1.4 : 0), 0);
+  hood.rotation.z = isSuv ? -0.07 : -0.17;
   hood.castShadow = true;
   bodyPivot.add(hood);
 
@@ -326,12 +351,12 @@ export function createCarMesh3D(
       new THREE.BoxGeometry(18, 1.4, 1.2),
       trimMat
     );
-    skirt.position.set(0, 2.6, zSign * 10.2);
+    skirt.position.set(0, 2.6 + rideHeight, zSign * 10.2);
     bodyPivot.add(skirt);
 
     for (const xPos of [-12, 12]) {
       const arch = new THREE.Mesh(archGeo, bodyMat);
-      arch.position.set(xPos, 4.5, zSign * 10.1);
+      arch.position.set(xPos, 4.5 + rideHeight * 0.7, zSign * 10.1);
       arch.castShadow = true;
       bodyPivot.add(arch);
     }
@@ -340,59 +365,97 @@ export function createCarMesh3D(
       new THREE.BoxGeometry(2.4, 1.4, 2.2),
       bodyMat
     );
-    mirror.position.set(5.5, 8.6, zSign * 10.2);
+    mirror.position.set(5.5, 8.6 + rideHeight, zSign * 10.2);
     bodyPivot.add(mirror);
   }
 
-  // Racing Stripe
+  // Racing Stripe / Police White Doors
   const stripe = new THREE.Mesh(
-    new THREE.BoxGeometry(34, 0.35, 3.4),
+    new THREE.BoxGeometry(isPolice ? 17 : 34, isPolice ? 5.6 : 0.35, isPolice ? 19.6 : 3.4),
     stripeMat
   );
-  stripe.position.set(0, 8.0, 0);
+  stripe.position.set(isPolice ? -1 : 0, isPolice ? 5.2 + rideHeight : 8.0 + rideHeight, 0);
   bodyPivot.add(stripe);
 
   // Smoked Glass Cabin
   const cabin = new THREE.Mesh(
-    new THREE.BoxGeometry(16, 4.8, 14.4),
+    new THREE.BoxGeometry(cabinLength, cabinHeight, 14.4),
     cabinMat
   );
-  cabin.position.set(-2, 10.1, 0);
+  cabin.position.set(isSuv ? -3.5 : -2, 10.1 + rideHeight + (isSuv ? 1.2 : 0), 0);
   cabin.castShadow = true;
   bodyPivot.add(cabin);
+
+  // SUV Roof Rails or Police Lightbar
+  let lightbarRed: THREE.MeshStandardMaterial | undefined;
+  let lightbarBlue: THREE.MeshStandardMaterial | undefined;
+
+  if (isSuv) {
+    for (const zSign of [-1, 1]) {
+      const rail = new THREE.Mesh(new THREE.BoxGeometry(19, 0.9, 1.0), trimMat);
+      rail.position.set(-3.5, 14.8 + rideHeight, zSign * 5.8);
+      bodyPivot.add(rail);
+    }
+  } else if (isPolice) {
+    lightbarRed = new THREE.MeshStandardMaterial({
+      color: 0xff2222,
+      emissive: 0xff1111,
+      emissiveIntensity: 2.2
+    });
+    lightbarBlue = new THREE.MeshStandardMaterial({
+      color: 0x2563eb,
+      emissive: 0x3b82f6,
+      emissiveIntensity: 2.2
+    });
+    const lbBase = new THREE.Mesh(new THREE.BoxGeometry(2.8, 0.7, 11.2), trimMat);
+    lbBase.position.set(-1.5, 13.4 + rideHeight, 0);
+    bodyPivot.add(lbBase);
+
+    const lbR = new THREE.Mesh(new THREE.BoxGeometry(2.5, 1.1, 4.8), lightbarRed);
+    lbR.position.set(-1.5, 14.1 + rideHeight, -3.0);
+    bodyPivot.add(lbR);
+
+    const lbB = new THREE.Mesh(new THREE.BoxGeometry(2.5, 1.1, 4.8), lightbarBlue);
+    lbB.position.set(-1.5, 14.1 + rideHeight, 3.0);
+    bodyPivot.add(lbB);
+  }
 
   // Rear Diffuser & Dual Exhausts
   const diffuser = new THREE.Mesh(
     new THREE.BoxGeometry(3.2, 2.2, 17.5),
     trimMat
   );
-  diffuser.position.set(-19.2, 2.9, 0);
+  diffuser.position.set(-19.2, 2.9 + rideHeight * 0.6, 0);
   bodyPivot.add(diffuser);
 
   const exhaustGeo = new THREE.CylinderGeometry(1.1, 1.1, 3.5, 10);
   for (const zOffset of [-4.5, 4.5]) {
     const pipe = new THREE.Mesh(exhaustGeo, exhaustMat);
     pipe.rotation.z = Math.PI / 2;
-    pipe.position.set(-20.4, 3.0, zOffset);
+    pipe.position.set(-20.4, 3.0 + rideHeight * 0.6, zOffset);
     bodyPivot.add(pipe);
   }
 
-  // Carbon Rear Wing + Twin Struts
-  const wing = new THREE.Mesh(
-    new THREE.BoxGeometry(4.8, 1.1, 20.6),
-    trimMat
-  );
-  wing.position.set(-18.2, 11.8, 0);
-  wing.castShadow = true;
-  bodyPivot.add(wing);
-
-  for (const zOffset of [-6, 6]) {
-    const strut = new THREE.Mesh(
-      new THREE.BoxGeometry(1.8, 3.8, 1.1),
+  // Carbon Rear Wing (sports) or Lip Spoiler (sedan/police)
+  if (!isSuv) {
+    const wing = new THREE.Mesh(
+      new THREE.BoxGeometry(carId === 'sports' ? 4.8 : 2.8, 1.1, 20.6),
       trimMat
     );
-    strut.position.set(-17.6, 9.6, zOffset);
-    bodyPivot.add(strut);
+    wing.position.set(-18.2, (carId === 'sports' ? 11.8 : 9.1) + rideHeight, 0);
+    wing.castShadow = true;
+    bodyPivot.add(wing);
+
+    if (carId === 'sports') {
+      for (const zOffset of [-6, 6]) {
+        const strut = new THREE.Mesh(
+          new THREE.BoxGeometry(1.8, 3.8, 1.1),
+          trimMat
+        );
+        strut.position.set(-17.6, 9.6 + rideHeight, zOffset);
+        bodyPivot.add(strut);
+      }
+    }
   }
 
   // Emissive LED Headlights & Taillight Bar
@@ -401,7 +464,7 @@ export function createCarMesh3D(
       new THREE.BoxGeometry(1.2, 1.8, 3.8),
       headlightMat
     );
-    hl.position.set(19.6, 5.1, zOffset);
+    hl.position.set(19.6, 5.1 + rideHeight, zOffset);
     bodyPivot.add(hl);
   }
 
@@ -409,7 +472,7 @@ export function createCarMesh3D(
     new THREE.BoxGeometry(1.2, 1.7, 15.5),
     taillightMat
   );
-  rearLightBar.position.set(-19.3, 5.9, 0);
+  rearLightBar.position.set(-19.3, 5.9 + rideHeight, 0);
   bodyPivot.add(rearLightBar);
 
   // Dual Exhaust Flames
@@ -426,11 +489,17 @@ export function createCarMesh3D(
     exhaustFlames.push(flame);
   }
 
-  // 4 Spinning Wheels with Multi-Spoke Alloy Rims & Brake Calipers
+  // 4 Spinning Wheels with Multi-Spoke Alloy Rims, Ventilated Brake Discs & Calipers
   const wheels: THREE.Mesh[] = [];
-  const wheelGeo = new THREE.CylinderGeometry(4.2, 4.2, 3.4, 18);
-  const rimGeo = new THREE.CylinderGeometry(2.5, 2.5, 3.55, 12);
-  const spokeGeo = new THREE.BoxGeometry(4.6, 3.65, 0.55);
+  const wheelGeo = new THREE.CylinderGeometry(wheelRadius, wheelRadius, 3.4, 18);
+  const rimGeo = new THREE.CylinderGeometry(wheelRadius * 0.6, wheelRadius * 0.6, 3.55, 12);
+  const discGeo = new THREE.CylinderGeometry(wheelRadius * 0.48, wheelRadius * 0.48, 0.7, 14);
+  const discMat = new THREE.MeshStandardMaterial({
+    color: 0x94a3b8,
+    metalness: 0.85,
+    roughness: 0.32
+  });
+  const spokeGeo = new THREE.BoxGeometry(wheelRadius * 1.1, 3.65, 0.55);
   const caliperGeo = new THREE.BoxGeometry(2.0, 2.2, 1.2);
 
   const makeWheel = () => {
@@ -439,6 +508,8 @@ export function createCarMesh3D(
     w.castShadow = true;
     const r = new THREE.Mesh(rimGeo, rimMat);
     w.add(r);
+    const disc = new THREE.Mesh(discGeo, discMat);
+    w.add(disc);
     for (let s = 0; s < 3; s++) {
       const spoke = new THREE.Mesh(spokeGeo, rimMat);
       spoke.rotation.y = (s * Math.PI) / 3;
@@ -449,28 +520,58 @@ export function createCarMesh3D(
   };
 
   const frontLeftPivot = new THREE.Group();
-  frontLeftPivot.position.set(12, 4.2, -10.5);
+  frontLeftPivot.position.set(12, wheelRadius, -10.5);
   frontLeftPivot.add(makeWheel());
   const flCal = new THREE.Mesh(caliperGeo, caliperMat);
   flCal.position.set(-1.2, 0.5, 0);
   frontLeftPivot.add(flCal);
-  bodyPivot.add(frontLeftPivot);
+  root.add(frontLeftPivot);
 
   const frontRightPivot = new THREE.Group();
-  frontRightPivot.position.set(12, 4.2, 10.5);
+  frontRightPivot.position.set(12, wheelRadius, 10.5);
   frontRightPivot.add(makeWheel());
   const frCal = new THREE.Mesh(caliperGeo, caliperMat);
   frCal.position.set(-1.2, 0.5, 0);
   frontRightPivot.add(frCal);
-  bodyPivot.add(frontRightPivot);
+  root.add(frontRightPivot);
 
-  const rearLeft = makeWheel();
-  rearLeft.position.set(-12, 4.2, -10.5);
-  bodyPivot.add(rearLeft);
+  const rearLeftMount = new THREE.Group();
+  rearLeftMount.position.set(-12, wheelRadius, -10.5);
+  rearLeftMount.add(makeWheel());
+  const rlCal = new THREE.Mesh(caliperGeo, caliperMat);
+  rlCal.position.set(1.2, 0.5, 0);
+  rearLeftMount.add(rlCal);
+  root.add(rearLeftMount);
 
-  const rearRight = makeWheel();
-  rearRight.position.set(-12, 4.2, 10.5);
-  bodyPivot.add(rearRight);
+  const rearRightMount = new THREE.Group();
+  rearRightMount.position.set(-12, wheelRadius, 10.5);
+  rearRightMount.add(makeWheel());
+  const rrCal = new THREE.Mesh(caliperGeo, caliperMat);
+  rrCal.position.set(1.2, 0.5, 0);
+  rearRightMount.add(rrCal);
+  root.add(rearRightMount);
+
+  const wheelMounts: [THREE.Group, THREE.Group, THREE.Group, THREE.Group] = [
+    frontLeftPivot,
+    frontRightPivot,
+    rearLeftMount,
+    rearRightMount
+  ];
+
+  // Damage deformation helper (visible dents, scuffed clearcoat, dimmed lights)
+  const baseHoodY = hood.position.y;
+  const baseHoodRot = hood.rotation.z;
+  const baseSplitterY = splitter.position.y;
+  const applyDamage = (health01: number) => {
+    const dmg = Math.max(0, Math.min(1, 1 - health01));
+    hood.position.y = baseHoodY - dmg * 0.85;
+    hood.rotation.z = baseHoodRot + dmg * 0.16;
+    splitter.position.y = baseSplitterY - dmg * 0.7;
+    splitter.rotation.y = dmg * 0.08;
+    bodyMat.clearcoat = 1.0 - dmg * 0.75;
+    bodyMat.roughness = 0.18 + dmg * 0.55;
+    headlightMat.emissiveIntensity = health01 <= 0.05 ? 0.1 : 2.2 - dmg * 1.4;
+  };
 
   // Floating Nameplate
   const labelText = isLocal ? `${displayName} (You)` : displayName;
@@ -506,10 +607,15 @@ export function createCarMesh3D(
     wheels,
     frontLeftPivot,
     frontRightPivot,
+    wheelMounts,
+    wheelBaseY: wheelRadius,
     exhaustFlames,
     flameMat,
     taillightMat,
+    lightbarRed,
+    lightbarBlue,
     nameplate,
+    applyDamage,
     dispose
   };
 }

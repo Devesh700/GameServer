@@ -15,9 +15,22 @@ import {
   type Vec2
 } from '@gamehub/shared';
 import { createCarMesh3D, type CarMesh3D } from './carMesh3d';
+import { SoundEngine } from './audio/SoundEngine';
+import { InputManager } from './input/InputManager';
 import { ParticleSystem3D } from './particles3d';
 import {
+  CAR_SPECS,
+  VehiclePhysicsEngine,
+  type CarSpec
+} from './physics/VehiclePhysics';
+import {
+  loadGameSettings,
+  saveGameSettings,
+  type GameSettings
+} from './settings';
+import {
   buildTrack3D,
+  getMapAtmosphere,
   type BoostPadVisual,
   type MapAtmosphere,
   type Track3DAssets
@@ -28,7 +41,8 @@ import type {
   CarRaceHudState,
   CarRaceMountOptions,
   ServerVehicleSnapshot,
-  TouchInputState
+  TouchInputState,
+  WeatherMode
 } from './types';
 
 interface VehicleVisualState {
@@ -58,10 +72,21 @@ interface LocalPredictionState {
   driftCharge: number;
   miniTurboRemaining: number;
   accelSignal: number;
+  pitchRad: number;
+  rollRad: number;
+  slipAngleRad: number;
+  suspensionCompressions: [number, number, number, number];
+  absActive: boolean;
+  tcsActive: boolean;
+  escActive: boolean;
+  health: number;
+  isWrecked: boolean;
+  wreckTimer: number;
 }
 
 interface OfflineTrafficCar {
   id: string;
+  carId: CarSpec['id'];
   displayName: string;
   color: string;
   x: number;
@@ -75,6 +100,9 @@ interface OfflineTrafficCar {
   laneOffset: number;
   lap: number;
   checkpointIndex: number;
+  health: number;
+  isWrecked: boolean;
+  wreckTimer: number;
 }
 
 const CAMERA_ORDER: CameraMode[] = ['chase', 'hood', 'bumper', 'overhead'];
@@ -288,6 +316,8 @@ export class CarRaceGame {
   private readonly track: TrackConfig;
   private readonly mapId: MapId;
   private readonly mode: GameMode;
+  private readonly carId: CarSpec['id'];
+  private weather: WeatherMode;
   private readonly physicsCfg = VEHICLE_PHYSICS['car-race'];
 
   private readonly container: HTMLElement;
@@ -302,16 +332,26 @@ export class CarRaceGame {
   private readonly renderer: THREE.WebGLRenderer;
   private readonly envRT: THREE.WebGLRenderTarget;
   private readonly sunLight: THREE.DirectionalLight;
+  private readonly hemiLight: THREE.HemisphereLight;
   private readonly skyDome: THREE.Mesh;
-  private readonly skyUniforms: { uTime: { value: number } };
+  private readonly skyUniforms: {
+    uTime: { value: number };
+    uTopColor: { value: THREE.Color };
+    uHorizonColor: { value: THREE.Color };
+  };
   private readonly trackAssets: Track3DAssets;
   private readonly particles: ParticleSystem3D;
   private readonly boostPads: BoostPadVisual[];
   private readonly speedLines: THREE.LineSegments;
   private readonly speedLinesMat: THREE.LineBasicMaterial;
+  private readonly rainLines: THREE.LineSegments;
+  private readonly rainPositions: Float32Array;
   private readonly resizeObserver: ResizeObserver;
+  private settings: GameSettings;
+  private readonly inputManager: InputManager;
+  private readonly physicsEngine: VehiclePhysicsEngine;
+  private readonly soundEngine: SoundEngine;
 
-  private readonly pressedKeys = new Set<string>();
   private readonly serverVehicles = new Map<string, ServerVehicleSnapshot>();
   private readonly visuals = new Map<string, VehicleVisualState>();
   private readonly offlineTraffic: OfflineTrafficCar[] = [];
@@ -332,7 +372,17 @@ export class CarRaceGame {
     isDrifting: false,
     driftCharge: 0,
     miniTurboRemaining: 0,
-    accelSignal: 0
+    accelSignal: 0,
+    pitchRad: 0,
+    rollRad: 0,
+    slipAngleRad: 0,
+    suspensionCompressions: [0.35, 0.35, 0.35, 0.35],
+    absActive: false,
+    tcsActive: false,
+    escActive: false,
+    health: 100,
+    isWrecked: false,
+    wreckTimer: 0
   };
 
   private phase: RoomPhase = 'waiting';
@@ -358,6 +408,7 @@ export class CarRaceGame {
   private lastHudSignature = '';
 
   private cameraShake = 0;
+  private slowMoTimer = 0;
   private camPos = new THREE.Vector3();
   private camTarget = new THREE.Vector3();
   private camInitialized = false;
@@ -384,6 +435,8 @@ export class CarRaceGame {
       'coastal-highway';
     this.mode =
       options.mode ?? (stateObj.mode as GameMode | undefined) ?? 'circuit';
+    this.carId = options.carId ?? 'sports';
+    this.weather = options.weather ?? 'night';
     this.totalLaps =
       typeof stateObj.totalLaps === 'number'
         ? stateObj.totalLaps
@@ -409,13 +462,13 @@ export class CarRaceGame {
     this.renderer.domElement.style.touchAction = 'none';
     this.container.appendChild(this.renderer.domElement);
 
-    // Build 3D Track & Moonlit Twilight Atmosphere
-    this.trackAssets = buildTrack3D(this.track, this.mapId);
+    // Build 3D Track & Weather Atmosphere
+    this.trackAssets = buildTrack3D(this.track, this.mapId, this.weather);
     const atm = this.trackAssets.atmosphere;
 
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(atm.fogColor);
-    this.scene.fog = new THREE.Fog(atm.fogColor, 680, 2500);
+    this.scene.fog = new THREE.Fog(atm.fogColor, atm.fogNear, atm.fogFar);
 
     // Environment Reflections (PMREMGenerator)
     this.envRT = generateEnvironmentMap(this.renderer, atm);
@@ -431,7 +484,7 @@ export class CarRaceGame {
     );
     this.scene.add(this.skyDome);
 
-    // Chase Camera + Radial Motion Blur Streaks
+    // Chase Camera + Radial Motion Blur Streaks + Pooled Rain Streaks
     this.camera = new THREE.PerspectiveCamera(60, width / height, 1, 4800);
     const spawn = this.track.spawnPoints[0];
     this.camera.position.set(spawn.x - 105, 50, spawn.y);
@@ -442,9 +495,40 @@ export class CarRaceGame {
     this.speedLines = sl.lines;
     this.speedLinesMat = sl.material;
 
-    // Moonlit Twilight Lighting + Shadow-Casting Directional Light
-    const hemi = new THREE.HemisphereLight(atm.hemiSky, atm.hemiGround, 0.85);
-    this.scene.add(hemi);
+    const rainCount = 260;
+    this.rainPositions = new Float32Array(rainCount * 6);
+    for (let i = 0; i < rainCount; i++) {
+      const rx = (Math.random() - 0.5) * 180;
+      const ry = (Math.random() - 0.5) * 90;
+      const rz = -10 - Math.random() * 140;
+      const idx = i * 6;
+      this.rainPositions[idx] = rx;
+      this.rainPositions[idx + 1] = ry;
+      this.rainPositions[idx + 2] = rz;
+      this.rainPositions[idx + 3] = rx - 0.8;
+      this.rainPositions[idx + 4] = ry - 6.5;
+      this.rainPositions[idx + 5] = rz + 2.2;
+    }
+    const rainGeo = new THREE.BufferGeometry();
+    rainGeo.setAttribute(
+      'position',
+      new THREE.BufferAttribute(this.rainPositions, 3)
+    );
+    this.rainLines = new THREE.LineSegments(
+      rainGeo,
+      new THREE.LineBasicMaterial({
+        color: 0xcbd5e1,
+        transparent: true,
+        opacity: 0.42
+      })
+    );
+    this.rainLines.frustumCulled = false;
+    this.rainLines.visible = this.weather === 'rain';
+    this.camera.add(this.rainLines);
+
+    // Atmosphere Lighting + Shadow-Casting Directional Light
+    this.hemiLight = new THREE.HemisphereLight(atm.hemiSky, atm.hemiGround, 0.85);
+    this.scene.add(this.hemiLight);
 
     this.sunLight = new THREE.DirectionalLight(atm.sunColor, atm.sunIntensity);
     this.sunLight.position.set(spawn.x + 240, 380, spawn.y - 160);
@@ -467,10 +551,25 @@ export class CarRaceGame {
     this.particles = new ParticleSystem3D();
     this.scene.add(this.particles.group);
 
-    // Input, Camera Orbit & Resize listeners
-    window.addEventListener('keydown', this.handleKeyDown);
-    window.addEventListener('keyup', this.handleKeyUp);
+    // Modular Settings, Unified Input (Keyboard/Gamepad/Touch/Gyro) & Cannon-es Physics
+    this.settings = loadGameSettings();
+    this.inputManager = new InputManager({
+      touchInputRef: this.touchInputRef,
+      settings: this.settings,
+      onCameraCycle: () => this.cycleCamera()
+    });
+    this.physicsEngine = new VehiclePhysicsEngine(
+      this.carId,
+      this.settings,
+      this.physicsCfg
+    );
+    this.soundEngine = new SoundEngine();
 
+    // Unlock Web Audio on first user gesture
+    window.addEventListener('pointerdown', this.handleAudioUnlock, { once: true });
+    window.addEventListener('keydown', this.handleAudioUnlock, { once: true });
+
+    // Camera Orbit & Resize listeners
     const canvas = this.renderer.domElement;
     canvas.addEventListener('pointerdown', this.handlePointerDown);
     canvas.addEventListener('pointermove', this.handlePointerMove);
@@ -481,10 +580,14 @@ export class CarRaceGame {
     this.resizeObserver = new ResizeObserver(() => this.handleResize());
     this.resizeObserver.observe(this.container);
 
-    // Expose camera controls to React HUD
+    // Expose camera & settings controls to React HUD
     this.callbacks?.onReady?.({
       cycleCamera: () => this.cycleCamera(),
-      setCameraMode: (mode: CameraMode) => this.setCameraMode(mode)
+      setCameraMode: (mode: CameraMode) => this.setCameraMode(mode),
+      setWeather: (weather: WeatherMode) => this.setWeather(weather),
+      getSettings: () => ({ ...this.settings }),
+      updateSettings: (patch: Partial<GameSettings>) => this.updateSettings(patch),
+      setMuted: (muted: boolean) => this.soundEngine.setMuted(muted)
     });
 
     // Initialize either Offline Free Roam OR Colyseus room sync
@@ -515,6 +618,45 @@ export class CarRaceGame {
     this.camInitialized = false;
     this.callbacks?.onCameraModeChange?.(mode);
     this.emitHud(true);
+  }
+
+  private readonly handleAudioUnlock = (): void => {
+    this.soundEngine.unlock();
+  };
+
+  setWeather(weather: WeatherMode): void {
+    this.weather = weather;
+    const atm = getMapAtmosphere(this.mapId, weather);
+    this.scene.background = new THREE.Color(atm.fogColor);
+    this.scene.fog = new THREE.Fog(atm.fogColor, atm.fogNear, atm.fogFar);
+    this.skyUniforms.uTopColor.value.copy(atm.skyTop);
+    this.skyUniforms.uHorizonColor.value.copy(atm.skyHorizon);
+    this.hemiLight.color.setHex(atm.hemiSky);
+    this.hemiLight.groundColor.setHex(atm.hemiGround);
+    this.sunLight.color.setHex(atm.sunColor);
+    this.sunLight.intensity = atm.sunIntensity;
+
+    const isRain = weather === 'rain';
+    this.rainLines.visible = isRain;
+    this.trackAssets.asphaltMat.roughness = isRain ? 0.22 : 0.68;
+    this.trackAssets.asphaltMat.metalness = isRain ? 0.28 : 0.14;
+    this.trackAssets.asphaltMat.clearcoat = isRain ? 0.92 : 0.08;
+    this.trackAssets.asphaltMat.envMapIntensity = isRain ? 1.55 : 0.85;
+    this.trackAssets.streetLampMat.emissiveIntensity = atm.lampIntensity;
+    if (this.trackAssets.waterMat) {
+      this.trackAssets.waterMat.color.setHex(
+        weather === 'day' ? 0x0e5a8a : 0x0f2d44
+      );
+    }
+    this.emitHud(true);
+  }
+
+  updateSettings(patch: Partial<GameSettings>): GameSettings {
+    this.settings = { ...this.settings, ...patch };
+    saveGameSettings(this.settings);
+    this.inputManager.updateSettings(this.settings);
+    this.physicsEngine.setSettings(this.settings);
+    return { ...this.settings };
   }
 
   private readonly handlePointerDown = (e: PointerEvent): void => {
@@ -579,9 +721,10 @@ export class CarRaceGame {
     this.spawnVisual(localSnap, true);
     this.initLocalPrediction(localSnap);
 
-    // Spawn 7 AI traffic cars distributed along track waypoints
+    // Spawn 7 AI traffic cars distributed along track waypoints (mixed sedan/suv/sports/police)
     const wps = this.track.waypoints;
     const trafficCount = 7;
+    const carClasses: CarSpec['id'][] = ['sedan', 'suv', 'sports', 'sedan', 'suv', 'sports', 'police'];
     for (let i = 0; i < trafficCount; i++) {
       const wpIdx =
         Math.floor(((i + 1) / (trafficCount + 1)) * wps.length) % wps.length;
@@ -593,9 +736,11 @@ export class CarRaceGame {
       const perpY = Math.cos(angle) * laneOffset;
       const targetSpeed = 165 + (i % 4) * 28;
       const id = `traffic-${i + 1}`;
+      const carClass = carClasses[i % carClasses.length];
 
       const car: OfflineTrafficCar = {
         id,
+        carId: carClass,
         displayName: TRAFFIC_NAMES[i % TRAFFIC_NAMES.length],
         color: TRAFFIC_COLORS[i % TRAFFIC_COLORS.length],
         x: wp.x + perpX,
@@ -608,7 +753,10 @@ export class CarRaceGame {
         waypointIndex: (wpIdx + 1) % wps.length,
         laneOffset,
         lap: 1,
-        checkpointIndex: 0
+        checkpointIndex: 0,
+        health: 100,
+        isWrecked: false,
+        wreckTimer: 0
       };
       this.offlineTraffic.push(car);
 
@@ -630,15 +778,24 @@ export class CarRaceGame {
         lastProcessedSeq: 0
       };
       this.serverVehicles.set(id, snap);
-      this.spawnVisual(snap, false);
+      this.spawnVisual(snap, false, carClass);
     }
 
     this.callbacks?.onRaceStart?.();
     this.emitHud(true);
   }
 
-  private spawnVisual(snap: ServerVehicleSnapshot, isLocal: boolean): void {
-    const mesh = createCarMesh3D(snap.displayName, snap.vehicleColor, isLocal);
+  private spawnVisual(
+    snap: ServerVehicleSnapshot,
+    isLocal: boolean,
+    carClass: CarSpec['id'] = isLocal ? this.carId : 'sports'
+  ): void {
+    const mesh = createCarMesh3D(
+      snap.displayName,
+      snap.vehicleColor,
+      isLocal,
+      carClass
+    );
     mesh.root.position.set(snap.x, 0, snap.y);
     mesh.root.rotation.y = -snap.angle;
     this.scene.add(mesh.root);
@@ -655,17 +812,6 @@ export class CarRaceGame {
       renderRoll: 0
     });
   }
-
-  private readonly handleKeyDown = (e: KeyboardEvent): void => {
-    if (e.code === 'KeyC' && !e.repeat) {
-      this.cycleCamera();
-    }
-    this.pressedKeys.add(e.code);
-  };
-
-  private readonly handleKeyUp = (e: KeyboardEvent): void => {
-    this.pressedKeys.delete(e.code);
-  };
 
   private handleResize(): void {
     if (this.isDestroyed) return;
@@ -830,43 +976,22 @@ export class CarRaceGame {
     this.localPred.driftCharge = 0;
     this.localPred.miniTurboRemaining = 0;
     this.localPred.accelSignal = 0;
+    this.localPred.pitchRad = 0;
+    this.localPred.rollRad = 0;
+    this.localPred.slipAngleRad = 0;
+    this.localPred.absActive = false;
+    this.localPred.tcsActive = false;
+    this.localPred.escActive = false;
     this.pendingInputs.length = 0;
+    this.physicsEngine.resetPose(snap.x, snap.y, snap.angle, snap.speed);
   }
 
   private sampleInput(): Omit<PlayerInput, 'seq'> {
-    const touch = this.touchInputRef?.current;
-
-    const kbThrottle =
-      this.pressedKeys.has('ArrowUp') || this.pressedKeys.has('KeyW');
-    const kbBrake =
-      this.pressedKeys.has('ArrowDown') || this.pressedKeys.has('KeyS');
-    const kbLeft =
-      this.pressedKeys.has('ArrowLeft') || this.pressedKeys.has('KeyA');
-    const kbRight =
-      this.pressedKeys.has('ArrowRight') || this.pressedKeys.has('KeyD');
-    const kbBoost = this.pressedKeys.has('Space');
-    const kbDrift =
-      this.pressedKeys.has('ShiftLeft') || this.pressedKeys.has('ShiftRight');
-
-    // Support continuous analog steer (-1..1) from circular touch wheel or keyboard
-    let steer = 0;
-    if (kbLeft && !kbRight) steer = -1;
-    else if (kbRight && !kbLeft) steer = 1;
-    else if (touch && Math.abs(touch.steer) > 0.02) {
-      steer = THREE.MathUtils.clamp(touch.steer, -1, 1);
-    }
-
-    const brake = kbBrake || Boolean(touch?.brake);
-    const drift =
-      kbDrift || Boolean(touch?.drift) || (brake && Math.abs(steer) > 0.15);
-
-    return {
-      throttle: kbThrottle || Boolean(touch?.throttle),
-      brake,
-      steer,
-      boost: kbBoost || Boolean(touch?.boost),
-      drift
-    };
+    const speedRatio = Math.min(
+      1,
+      Math.abs(this.localPred.speed) / Math.max(1, this.physicsCfg.maxSpeed)
+    );
+    return this.inputManager.sample(speedRatio, this.localPred.slipAngleRad);
   }
 
   private maybeSendInput(
@@ -922,6 +1047,39 @@ export class CarRaceGame {
     if (wps.length === 0) return;
 
     for (const car of this.offlineTraffic) {
+      if (car.isWrecked) {
+        car.speed *= Math.exp(-3.5 * dt);
+        car.vx *= Math.exp(-3.5 * dt);
+        car.vy *= Math.exp(-3.5 * dt);
+        car.x += car.vx * dt;
+        car.y += car.vy * dt;
+        car.wreckTimer -= dt;
+        if (Math.random() < 0.35) {
+          this.particles.emitSmoke(car.x, 4, car.y, true);
+        }
+        if (car.wreckTimer <= 0) {
+          // Respawn fresh traffic car down the road after wreck linger
+          const wp = wps[car.waypointIndex % wps.length];
+          const nextWp = wps[(car.waypointIndex + 1) % wps.length];
+          car.angle = Math.atan2(nextWp.y - wp.y, nextWp.x - wp.x);
+          car.x = wp.x + car.laneOffset;
+          car.y = wp.y + car.laneOffset;
+          car.speed = car.targetSpeed;
+          car.vx = Math.cos(car.angle) * car.speed;
+          car.vy = Math.sin(car.angle) * car.speed;
+          car.health = 100;
+          car.isWrecked = false;
+        }
+        const snap = this.serverVehicles.get(car.id);
+        if (snap) {
+          snap.x = car.x;
+          snap.y = car.y;
+          snap.angle = car.angle;
+          snap.speed = car.speed;
+        }
+        continue;
+      }
+
       const wp = wps[car.waypointIndex % wps.length];
       const tx = wp.x + car.laneOffset;
       const ty = wp.y + car.laneOffset;
@@ -992,198 +1150,97 @@ export class CarRaceGame {
 
     const phys = this.physicsCfg;
     const onTrack = this.isOnTrack(this.localPred.x, this.localPred.y);
-    const surfaceMult = onTrack ? 1 : phys.offTrackMultiplier;
+    this.physicsEngine.setSurfaceState(onTrack, this.weather === 'rain' ? 1 : 0);
 
-    // 1. Progressive steering ramp (analog -1..1)
-    const rampRate =
-      Math.abs(input.steer) < 0.05 ? phys.steerRampRate * 1.4 : phys.steerRampRate;
-    const steerDelta = input.steer - this.localPred.steerSmoothed;
-    const maxStep = rampRate * dt;
-    if (Math.abs(steerDelta) <= maxStep) {
-      this.localPred.steerSmoothed = input.steer;
+    const prevSpeed = this.localPred.speed;
+    const wasDrifting = this.localPred.isDrifting;
+    const prevDriftCharge = this.localPred.driftCharge;
+
+    const out = this.physicsEngine.step(dt, input);
+    this.localPred.x = out.x;
+    this.localPred.y = out.y;
+    this.localPred.vx = out.vx;
+    this.localPred.vy = out.vy;
+    this.localPred.angle = out.angle;
+    this.localPred.speed = out.speed;
+    this.localPred.steerSmoothed = input.steer;
+    this.localPred.boostFuel = out.boostFuel;
+    this.localPred.isBoosting = out.isBoosting;
+    this.localPred.isDrifting = out.isDrifting;
+    this.localPred.driftCharge = out.driftCharge;
+    this.localPred.pitchRad = out.pitchRad;
+    this.localPred.rollRad = out.rollRad;
+    this.localPred.slipAngleRad = out.slipAngleRad;
+    this.localPred.suspensionCompressions = out.suspensionCompressions;
+    this.localPred.absActive = out.absActive;
+    this.localPred.tcsActive = out.tcsActive;
+    this.localPred.escActive = out.escActive;
+
+    // Damage slows max speed and triggers engine smoke when health < 45%
+    if (this.localPred.isWrecked) {
+      this.localPred.speed *= Math.exp(-3.0 * dt);
+      this.localPred.vx *= Math.exp(-3.0 * dt);
+      this.localPred.vy *= Math.exp(-3.0 * dt);
+      this.localPred.wreckTimer -= dt;
+      if (Math.random() < 0.4) {
+        this.particles.emitSmoke(this.localPred.x, 4.5, this.localPred.y, true);
+      }
+      if (this.isOfflineFreeRoam && this.localPred.wreckTimer <= 0) {
+        const spawn = this.track.spawnPoints[0];
+        this.localPred.health = 100;
+        this.localPred.isWrecked = false;
+        this.physicsEngine.resetPose(spawn.x, spawn.y, spawn.angle, 0);
+        this.localPred.x = spawn.x;
+        this.localPred.y = spawn.y;
+        this.localPred.angle = spawn.angle;
+        this.localPred.speed = 0;
+        this.localPred.vx = 0;
+        this.localPred.vy = 0;
+      }
     } else {
-      this.localPred.steerSmoothed += Math.sign(steerDelta) * maxStep;
-    }
-
-    // 2. Decompose velocity into forward & lateral components
-    let fx = Math.cos(this.localPred.angle);
-    let fy = Math.sin(this.localPred.angle);
-    let rx = -fy;
-    let ry = fx;
-
-    let forwardSpeed = this.localPred.vx * fx + this.localPred.vy * fy;
-    let lateralSpeed = this.localPred.vx * rx + this.localPred.vy * ry;
-    const prevForwardSpeed = forwardSpeed;
-
-    // 3. Drift & Mini-Turbo
-    const wantsDrift =
-      Boolean(input.drift) || (input.brake && Math.abs(input.steer) > 0.15);
-    const canDrift =
-      wantsDrift &&
-      forwardSpeed >= phys.maxSpeed * 0.35 &&
-      (Math.abs(input.steer) > 0.15 || this.localPred.isDrifting);
-
-    if (canDrift) {
-      this.localPred.isDrifting = true;
-      this.localPred.driftCharge = Math.min(
-        100,
-        this.localPred.driftCharge + 55 * dt
-      );
-      this.localPred.boostFuel = Math.min(
-        100,
-        this.localPred.boostFuel + phys.driftNitroGainPerSec * dt
-      );
-    } else if (this.localPred.isDrifting) {
-      if (this.localPred.driftCharge >= phys.miniTurboThreshold) {
-        this.localPred.miniTurboRemaining = 0.9;
-        forwardSpeed = Math.max(
-          forwardSpeed,
-          phys.maxSpeed * phys.miniTurboBoostMultiplier
+      const dmgSpeedFactor = 0.52 + 0.48 * (this.localPred.health / 100);
+      const maxAllowed = phys.maxSpeed * CAR_SPECS[this.carId].maxSpeedScale * 1.28 * dmgSpeedFactor;
+      if (Math.abs(this.localPred.speed) > maxAllowed) {
+        const clampRatio = maxAllowed / Math.abs(this.localPred.speed);
+        this.localPred.speed *= clampRatio;
+        this.localPred.vx *= clampRatio;
+        this.localPred.vy *= clampRatio;
+        this.physicsEngine.setPositionVelocity(
+          this.localPred.x,
+          this.localPred.y,
+          this.localPred.vx,
+          this.localPred.vy,
+          this.localPred.angle
         );
       }
-      this.localPred.isDrifting = false;
-      this.localPred.driftCharge = 0;
+      if (this.localPred.health < 45 && Math.random() < (this.localPred.health < 20 ? 0.38 : 0.16)) {
+        const hoodX = this.localPred.x + Math.cos(this.localPred.angle) * 14;
+        const hoodZ = this.localPred.y + Math.sin(this.localPred.angle) * 14;
+        this.particles.emitSmoke(hoodX, 5.5, hoodZ, this.localPred.health < 20);
+      }
     }
 
-    if (this.localPred.miniTurboRemaining > 0) {
+    if (wasDrifting && !out.isDrifting && prevDriftCharge >= phys.miniTurboThreshold) {
+      this.localPred.miniTurboRemaining = 0.9;
+    } else if (this.localPred.miniTurboRemaining > 0) {
       this.localPred.miniTurboRemaining = Math.max(
         0,
         this.localPred.miniTurboRemaining - dt
       );
     }
 
-    const isBoosting =
-      input.boost && input.throttle && this.localPred.boostFuel > 0;
-    this.localPred.isBoosting = isBoosting;
-
-    if (isBoosting) {
-      this.localPred.boostFuel = Math.max(
-        0,
-        this.localPred.boostFuel - phys.boostDrainPerSec * dt
-      );
-    } else if (!this.localPred.isDrifting) {
-      this.localPred.boostFuel = Math.min(
-        100,
-        this.localPred.boostFuel + phys.boostRegenPerSec * dt
-      );
-    }
-
-    const miniTurboMult =
-      this.localPred.miniTurboRemaining > 0 ? phys.miniTurboBoostMultiplier : 1;
-    const boostMult = Math.max(
-      isBoosting ? phys.boostMultiplier : 1,
-      miniTurboMult
-    );
-    const driftSpeedMult =
-      this.localPred.isDrifting && boostMult === 1
-        ? phys.driftSpeedRetention
-        : 1;
-    const effectiveMaxSpeed =
-      phys.maxSpeed * surfaceMult * boostMult * driftSpeedMult;
-
-    // 4. Torque curve + Quadratic Aerodynamic Drag (k * v^2) + Rolling Resistance
-    const speedFactor = Math.min(
-      1,
-      Math.abs(forwardSpeed) / Math.max(1, effectiveMaxSpeed)
-    );
-    const torqueScale = 1.25 - 0.55 * speedFactor;
-    const aeroDrag = phys.aeroDragCoeff * forwardSpeed * Math.abs(forwardSpeed);
-    const rollingRes =
-      Math.abs(forwardSpeed) > 1
-        ? Math.sign(forwardSpeed) * phys.rollingResistance * (onTrack ? 1 : 2.2)
-        : 0;
-
-    if (this.localPred.isDrifting) {
-      const targetDriftSpeed =
-        phys.maxSpeed * surfaceMult * phys.driftSpeedRetention;
-      if (forwardSpeed < targetDriftSpeed && input.throttle) {
-        forwardSpeed += phys.acceleration * 0.85 * torqueScale * dt;
-      } else if (forwardSpeed > effectiveMaxSpeed) {
-        forwardSpeed = Math.max(
-          effectiveMaxSpeed,
-          forwardSpeed - phys.friction * 0.7 * dt
-        );
-      }
-    } else if (input.throttle) {
-      forwardSpeed +=
-        (phys.acceleration * boostMult * torqueScale -
-          aeroDrag * 0.35 -
-          rollingRes * 0.25) *
-        dt;
-    } else if (input.brake) {
-      if (forwardSpeed > 0) {
-        forwardSpeed -= (phys.brakeDeceleration + aeroDrag + rollingRes) * dt;
-      } else {
-        forwardSpeed -= phys.acceleration * 0.6 * dt;
-      }
-    } else {
-      const totalCoastDecel = aeroDrag + rollingRes;
-      if (forwardSpeed > 0) {
-        forwardSpeed = Math.max(0, forwardSpeed - totalCoastDecel * dt);
-      } else if (forwardSpeed < 0) {
-        forwardSpeed = Math.min(0, forwardSpeed - totalCoastDecel * dt);
-      }
-    }
-
-    if (!onTrack && forwardSpeed > effectiveMaxSpeed) {
-      forwardSpeed = Math.max(
-        effectiveMaxSpeed,
-        forwardSpeed - phys.friction * 2.2 * dt
-      );
-    }
-
-    forwardSpeed = Math.max(
-      -phys.reverseMaxSpeed,
-      Math.min(effectiveMaxSpeed, forwardSpeed)
-    );
-
-    const rawAccel = dt > 0 ? (forwardSpeed - prevForwardSpeed) / dt : 0;
+    const rawAccel = dt > 0 ? (out.speed - prevSpeed) / dt : 0;
     this.localPred.accelSignal = lerp(
       this.localPred.accelSignal,
       rawAccel / Math.max(1, phys.acceleration),
       1 - Math.exp(-10 * dt)
     );
 
-    // 5. Bicycle / Ackermann Steering (v * tan(delta) / wheelbase) + high-speed understeer
-    const highSpeedUndersteer = this.localPred.isDrifting
-      ? 1
-      : 1 - 0.25 * Math.min(1, Math.abs(forwardSpeed) / phys.maxSpeed);
-    const turnMult = this.localPred.isDrifting ? phys.driftTurnMultiplier : 1;
-    const steerAngle =
-      this.localPred.steerSmoothed *
-      phys.maxSteerAngleRad *
-      turnMult *
-      highSpeedUndersteer;
-    const angularVel = (forwardSpeed * Math.tan(steerAngle)) / phys.wheelbase;
-
-    this.localPred.angle = normalizeAngle(this.localPred.angle + angularVel * dt);
-
-    // 6. Recompute basis & apply centrifugal load transfer + tire slip
-    fx = Math.cos(this.localPred.angle);
-    fy = Math.sin(this.localPred.angle);
-    rx = -fy;
-    ry = fx;
-
-    const centrifugalAccel = Math.abs(forwardSpeed * angularVel);
-    const slipLoadFactor =
-      1 / (1 + centrifugalAccel * phys.weightTransferCoeff * 0.0012);
-    const grip =
-      (this.localPred.isDrifting ? phys.driftLateralGrip : phys.lateralGrip) *
-      (onTrack ? 1 : 0.75) *
-      slipLoadFactor;
-    lateralSpeed *= Math.exp(-grip * dt);
-
-    // Tire slip scrubs a small amount of forward speed
-    const slipDrag = Math.abs(lateralSpeed) * 0.28 * dt;
-    if (forwardSpeed > slipDrag) {
-      forwardSpeed -= slipDrag;
-    }
-
-    this.localPred.vx = fx * forwardSpeed + rx * lateralSpeed;
-    this.localPred.vy = fy * forwardSpeed + ry * lateralSpeed;
-    this.localPred.speed = forwardSpeed;
-    this.localPred.x += this.localPred.vx * dt;
-    this.localPred.y += this.localPred.vy * dt;
+    const fx = Math.cos(this.localPred.angle);
+    const fy = Math.sin(this.localPred.angle);
+    const rx = -fy;
+    const ry = fx;
+    const lateralSpeed = this.localPred.vx * rx + this.localPred.vy * ry;
 
     // 7. Boost pad prediction
     const vehicleRadius = 18;
@@ -1192,13 +1249,21 @@ export class CarRaceGame {
       const dy = this.localPred.y - pad.y;
       const hitRadius = pad.radius + vehicleRadius;
       if (dx * dx + dy * dy <= hitRadius * hitRadius) {
-        this.localPred.boostFuel = Math.min(100, this.localPred.boostFuel + 35);
+        this.physicsEngine.addBoostFuel(35);
+        this.localPred.boostFuel = this.physicsEngine.getBoostFuel();
         this.localPred.speed = Math.max(
           this.localPred.speed,
           phys.maxSpeed * phys.boostMultiplier
         );
         this.localPred.vx = fx * this.localPred.speed + rx * lateralSpeed;
         this.localPred.vy = fy * this.localPred.speed + ry * lateralSpeed;
+        this.physicsEngine.setPositionVelocity(
+          this.localPred.x,
+          this.localPred.y,
+          this.localPred.vx,
+          this.localPred.vy,
+          this.localPred.angle
+        );
         this.localPred.isBoosting = true;
         break;
       }
@@ -1226,15 +1291,26 @@ export class CarRaceGame {
     }
 
     if (hitBarrier && Math.abs(this.localPred.speed) > 80) {
+      const impactForce = Math.abs(this.localPred.speed);
       this.localPred.speed *= 0.65;
       this.localPred.vx *= 0.65;
       this.localPred.vy *= 0.65;
-      this.triggerImpact(this.localPred.x, this.localPred.y, 6.0);
+      this.triggerImpact(this.localPred.x, this.localPred.y, 6.0, impactForce);
+    }
+    if (hitBarrier) {
+      this.physicsEngine.setPositionVelocity(
+        this.localPred.x,
+        this.localPred.y,
+        this.localPred.vx,
+        this.localPred.vy,
+        this.localPred.angle
+      );
     }
 
-    // 9. Real Car-to-Car Elastic Collision Physics
+    // 9. Mass-Based Car-to-Car Elastic Collision Physics + Damage Model
     const minCarDist = 38;
-    const restitution = 0.65;
+    const restitution = 0.68;
+    const myMass = CAR_SPECS[this.carId].massKg;
     for (const [id, other] of this.serverVehicles.entries()) {
       if (id === this.localSessionId) continue;
       const dx = this.localPred.x - other.x;
@@ -1247,36 +1323,65 @@ export class CarRaceGame {
         this.localPred.x += nx * overlap;
         this.localPred.y += ny * overlap;
 
+        const traffic = this.isOfflineFreeRoam
+          ? this.offlineTraffic.find((t) => t.id === id)
+          : undefined;
+        const otherMass = traffic ? CAR_SPECS[traffic.carId].massKg : 1450;
+        const invMassA = 1 / myMass;
+        const invMassB = 1 / otherMass;
+
         const ovx = Math.cos(other.angle) * other.speed;
         const ovy = Math.sin(other.angle) * other.speed;
         const relVn =
           (this.localPred.vx - ovx) * nx + (this.localPred.vy - ovy) * ny;
 
         if (relVn < 0) {
-          const impulse = -(1 + restitution) * relVn * 0.55;
-          this.localPred.vx += impulse * nx;
-          this.localPred.vy += impulse * ny;
+          const j = (-(1 + restitution) * relVn) / (invMassA + invMassB);
+          this.localPred.vx += j * invMassA * nx;
+          this.localPred.vy += j * invMassA * ny;
           this.localPred.speed =
-            (this.localPred.vx * fx + this.localPred.vy * fy) * 0.88;
-          this.localPred.vx *= 0.88;
-          this.localPred.vy *= 0.88;
+            (this.localPred.vx * fx + this.localPred.vy * fy) * 0.9;
+          this.localPred.vx *= 0.9;
+          this.localPred.vy *= 0.9;
 
-          if (this.isOfflineFreeRoam) {
-            const traffic = this.offlineTraffic.find((t) => t.id === id);
-            if (traffic) {
-              traffic.x -= nx * overlap;
-              traffic.y -= ny * overlap;
-              traffic.vx -= impulse * nx * 0.7;
-              traffic.vy -= impulse * ny * 0.7;
-              traffic.speed *= 0.78;
+          const impactForce = Math.abs(relVn) * (otherMass / 1400);
+          if (this.isOfflineFreeRoam && impactForce > 60) {
+            const dmg = (impactForce - 60) * 0.14;
+            this.localPred.health = Math.max(0, this.localPred.health - dmg);
+            if (this.localPred.health <= 0 && !this.localPred.isWrecked) {
+              this.localPred.isWrecked = true;
+              this.localPred.wreckTimer = 8.0;
             }
           }
+
+          if (traffic) {
+            traffic.x -= nx * overlap;
+            traffic.y -= ny * overlap;
+            traffic.vx -= j * invMassB * nx;
+            traffic.vy -= j * invMassB * ny;
+            traffic.speed *= 0.78;
+            if (impactForce > 55) {
+              traffic.health = Math.max(0, traffic.health - (impactForce - 55) * 0.22);
+              if (traffic.health <= 0 && !traffic.isWrecked) {
+                traffic.isWrecked = true;
+                traffic.wreckTimer = 8.0;
+              }
+            }
+          }
+
+          const hitX = (this.localPred.x + other.x) * 0.5;
+          const hitZ = (this.localPred.y + other.y) * 0.5;
+          this.triggerImpact(hitX, hitZ, Math.min(8.5, 3 + impactForce * 0.02), impactForce);
+          this.particles.emitSmoke(hitX, 3, hitZ, true);
         }
 
-        const hitX = (this.localPred.x + other.x) * 0.5;
-        const hitZ = (this.localPred.y + other.y) * 0.5;
-        this.triggerImpact(hitX, hitZ, 5.5);
-        this.particles.emitSmoke(hitX, 3, hitZ, true);
+        this.physicsEngine.setPositionVelocity(
+          this.localPred.x,
+          this.localPred.y,
+          this.localPred.vx,
+          this.localPred.vy,
+          this.localPred.angle
+        );
       }
     }
 
@@ -1372,13 +1477,30 @@ export class CarRaceGame {
           serverLocal.boostFuel,
           posBlend
         );
+        this.physicsEngine.setPositionVelocity(
+          this.localPred.x,
+          this.localPred.y,
+          this.localPred.vx,
+          this.localPred.vy,
+          this.localPred.angle
+        );
       }
     }
   }
 
-  private triggerImpact(x: number, z: number, shakeAmount: number): void {
+  private triggerImpact(
+    x: number,
+    z: number,
+    shakeAmount: number,
+    impactForce = 120
+  ): void {
     this.cameraShake = Math.min(8.5, Math.max(this.cameraShake, shakeAmount));
-    this.particles.emitSparks(x, 6, z, 12);
+    this.particles.emitSparks(x, 6, z, 14);
+    const forceNorm = Math.min(1, Math.max(0.15, impactForce / 280));
+    this.soundEngine.playImpact(forceNorm);
+    if (impactForce >= 210 && this.slowMoTimer <= 0) {
+      this.slowMoTimer = 0.28;
+    }
   }
 
   private snapLocalToServer(): void {
@@ -1423,19 +1545,8 @@ export class CarRaceGame {
           targetSlip = -this.localPred.steerSmoothed * 0.35;
         }
 
-        const speedNorm = Math.min(
-          1,
-          Math.abs(this.localPred.speed) / this.physicsCfg.maxSpeed
-        );
-        targetPitch = THREE.MathUtils.clamp(
-          this.localPred.accelSignal * 0.045 + (boosting ? 0.025 : 0),
-          -0.06,
-          0.07
-        );
-        targetRoll =
-          this.localPred.steerSmoothed *
-          speedNorm *
-          (this.localPred.isDrifting ? 0.095 : 0.065);
+        targetPitch = this.localPred.pitchRad;
+        targetRoll = this.localPred.rollRad;
 
         // Hide local nameplate/body appropriately in bumper/hood cameras
         visual.mesh.nameplate.visible =
@@ -1480,6 +1591,32 @@ export class CarRaceGame {
 
       // Emissive LED taillight intensity on brake
       visual.mesh.taillightMat.emissiveIntensity = braking ? 3.2 : 1.3;
+
+      // Visible suspension compression & damage deformation
+      if (visual.isLocal && this.localPred.initialized) {
+        const comp = this.localPred.suspensionCompressions;
+        const avgComp = (comp[0] + comp[1] + comp[2] + comp[3]) * 0.25;
+        visual.mesh.bodyPivot.position.y = (0.35 - avgComp) * 1.8;
+        for (let wIdx = 0; wIdx < 4; wIdx++) {
+          visual.mesh.wheelMounts[wIdx].position.y =
+            visual.mesh.wheelBaseY + (comp[wIdx] - 0.35) * 1.4;
+        }
+        visual.mesh.applyDamage(this.localPred.health / 100);
+      } else {
+        const traffic = this.isOfflineFreeRoam
+          ? this.offlineTraffic.find((t) => t.id === id)
+          : undefined;
+        if (traffic) {
+          visual.mesh.applyDamage(traffic.health / 100);
+        }
+      }
+
+      // Police cruiser flashing lightbar
+      if (visual.mesh.lightbarRed && visual.mesh.lightbarBlue) {
+        const flash = Math.floor(this.elapsedTime * 8) % 2 === 0;
+        visual.mesh.lightbarRed.emissiveIntensity = flash ? 3.4 : 0.2;
+        visual.mesh.lightbarBlue.emissiveIntensity = flash ? 0.2 : 3.4;
+      }
 
       // Exhaust flames
       visual.mesh.flameMat.color.setHex(miniTurbo ? 0x38bdf8 : 0xf97316);
@@ -1711,10 +1848,17 @@ export class CarRaceGame {
       countdown: this.countdown,
       isDrifting,
       driftCharge,
-      cameraMode: this.cameraMode
+      cameraMode: this.cameraMode,
+      weather: this.weather,
+      absActive: this.localPred.absActive,
+      tcsActive: this.localPred.tcsActive,
+      escActive: this.localPred.escActive,
+      health: Math.round(this.localPred.health),
+      isWrecked: this.localPred.isWrecked,
+      carName: CAR_SPECS[this.carId].name
     };
 
-    const sig = `${hud.lap}|${hud.totalLaps}|${hud.position}|${hud.totalRacers}|${hud.speed}|${hud.gear}|${hud.boostFuel}|${hud.phase}|${hud.countdown}|${hud.isDrifting ? 1 : 0}|${hud.driftCharge}|${hud.cameraMode}`;
+    const sig = `${hud.lap}|${hud.totalLaps}|${hud.position}|${hud.totalRacers}|${hud.speed}|${hud.gear}|${hud.boostFuel}|${hud.phase}|${hud.countdown}|${hud.isDrifting ? 1 : 0}|${hud.driftCharge}|${hud.cameraMode}|${hud.absActive ? 1 : 0}|${hud.tcsActive ? 1 : 0}|${hud.escActive ? 1 : 0}|${hud.health}|${hud.isWrecked ? 1 : 0}`;
     if (!force && sig === this.lastHudSignature) {
       return;
     }
@@ -1730,7 +1874,15 @@ export class CarRaceGame {
 
     const deltaMs = now - this.lastFrameTime;
     this.lastFrameTime = now;
-    const dt = Math.min(Math.max(deltaMs, 0), 50) / 1000;
+    const rawDt = Math.min(Math.max(deltaMs, 0), 50) / 1000;
+
+    let timeScale = 1.0;
+    if (this.slowMoTimer > 0) {
+      this.slowMoTimer = Math.max(0, this.slowMoTimer - rawDt);
+      timeScale = 0.38 + (1 - this.slowMoTimer / 0.28) * 0.62;
+    }
+    const dt = rawDt * timeScale;
+
     this.elapsedTime += dt;
     this.skyUniforms.uTime.value = this.elapsedTime;
 
@@ -1746,12 +1898,50 @@ export class CarRaceGame {
       this.snapLocalToServer();
     }
 
+    const speedRatio = Math.min(
+      1,
+      Math.abs(this.localPred.speed) / Math.max(1, this.physicsCfg.maxSpeed)
+    );
+    const gear = getGear(this.localPred.speed, this.physicsCfg.maxSpeed);
+    const slipSound =
+      this.localPred.isDrifting ||
+      (input.brake && Math.abs(this.localPred.speed) > 120)
+        ? Math.min(1, 0.35 + Math.abs(this.localPred.slipAngleRad) * 1.6)
+        : Math.max(0, (Math.abs(this.localPred.slipAngleRad) - 0.14) * 2.2);
+    this.soundEngine.update(
+      speedRatio,
+      gear,
+      input.throttle,
+      this.localPred.isBoosting,
+      slipSound,
+      this.localPred.isWrecked
+    );
+
     for (const pad of this.boostPads) {
       pad.chevron.scale.set(
         0.25,
         1 + Math.sin(this.elapsedTime * 4) * 0.08,
         1 + Math.sin(this.elapsedTime * 4) * 0.08
       );
+    }
+
+    this.trackAssets.updateTrafficLights(this.elapsedTime);
+    if (this.rainLines.visible) {
+      const posAttr = this.rainLines.geometry.getAttribute(
+        'position'
+      ) as THREE.BufferAttribute;
+      const arr = this.rainPositions;
+      const fallSpeed = 165 * rawDt;
+      for (let i = 0; i < arr.length; i += 6) {
+        arr[i + 1] -= fallSpeed;
+        arr[i + 4] -= fallSpeed;
+        if (arr[i + 1] < -45) {
+          const ny = 45;
+          arr[i + 1] = ny;
+          arr[i + 4] = ny - 6.5;
+        }
+      }
+      posAttr.needsUpdate = true;
     }
 
     this.updateVisuals(input, dt);
@@ -1768,8 +1958,10 @@ export class CarRaceGame {
 
     cancelAnimationFrame(this.rafId);
     this.resizeObserver.disconnect();
-    window.removeEventListener('keydown', this.handleKeyDown);
-    window.removeEventListener('keyup', this.handleKeyUp);
+    this.inputManager.dispose();
+    this.soundEngine.dispose();
+    window.removeEventListener('pointerdown', this.handleAudioUnlock);
+    window.removeEventListener('keydown', this.handleAudioUnlock);
 
     const canvas = this.renderer.domElement;
     canvas.removeEventListener('pointerdown', this.handlePointerDown);

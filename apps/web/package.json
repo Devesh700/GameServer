@@ -13,6 +13,7 @@
   "dependencies": {
     "@gamehub/shared": "workspace:*",
     "@supabase/supabase-js": "^2.121.0",
+    "cannon-es": "^0.20.0",
     "colyseus.js": "^0.16.22",
     "lucide-react": "^1.96.0",
     "next": "^16.5.3",

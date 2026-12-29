@@ -16,7 +16,10 @@ import {
   Trophy,
   Flame,
   RotateCcw,
-  Camera
+  Camera,
+  SlidersHorizontal,
+  Volume2,
+  VolumeX
 } from 'lucide-react';
 import {
   GAME_CATALOG,
@@ -35,6 +38,14 @@ import {
 } from '@gamehub/shared';
 import { GameCanvas } from '@/components/GameCanvas';
 import { TouchControls, type TouchInputState } from '@/components/TouchControls';
+import {
+  DEFAULT_GAME_SETTINGS,
+  loadGameSettings,
+  saveGameSettings,
+  type GameSettings,
+  type SteeringAssistLevel
+} from '@/games/car-race/settings';
+import type { WeatherMode } from '@/games/car-race/types';
 import { connectToGameRoom } from '@/lib/colyseus';
 import { getSavedNickname, getSavedVehicleColor } from '@/lib/player';
 import { getCurrentUser } from '@/lib/supabase';
@@ -58,6 +69,12 @@ interface HudSnapshot {
   countdown: number;
   isDrifting?: boolean;
   driftCharge?: number;
+  absActive?: boolean;
+  tcsActive?: boolean;
+  escActive?: boolean;
+  health?: number;
+  isWrecked?: boolean;
+  carName?: string;
 }
 
 function formatOrdinal(n: number): string {
@@ -96,6 +113,20 @@ function GameRoomContent() {
   const raceMode = modeInfo.id;
   const isOfflineFreeRoam = raceMode === 'free-roam';
 
+  const rawCar = searchParams.get('car');
+  const carId =
+    rawCar === 'sedan' || rawCar === 'suv' || rawCar === 'police'
+      ? rawCar
+      : 'sports';
+
+  const rawWeather = searchParams.get('weather');
+  const initialWeather: WeatherMode =
+    rawWeather === 'day' ||
+    rawWeather === 'dusk' ||
+    rawWeather === 'rain'
+      ? rawWeather
+      : 'night';
+
   const [statusMessage, setStatusMessage] = useState<string>(
     'Connecting to game server...'
   );
@@ -122,9 +153,20 @@ function GameRoomContent() {
   });
   const [raceResults, setRaceResults] = useState<MatchResultPayload[] | null>(null);
   const [cameraLabel, setCameraLabel] = useState<string>('Chase');
+  const [showSettings, setShowSettings] = useState(false);
+  const [isMuted, setIsMuted] = useState(false);
+  const [weather, setWeather] = useState<WeatherMode>(initialWeather);
+  const [gameSettings, setGameSettings] = useState<GameSettings>(() =>
+    typeof window !== 'undefined' ? loadGameSettings() : DEFAULT_GAME_SETTINGS
+  );
 
   const roomRef = useRef<Room | null>(null);
   const cameraCycleRef = useRef<(() => string | void) | null>(null);
+  const muteSetRef = useRef<((muted: boolean) => void) | null>(null);
+  const weatherSetRef = useRef<((w: WeatherMode) => void) | null>(null);
+  const settingsUpdateRef = useRef<
+    ((patch: Partial<GameSettings>) => GameSettings) | null
+  >(null);
   const touchInputRef = useRef<TouchInputState>({
     throttle: false,
     brake: false,
@@ -279,8 +321,26 @@ function GameRoomContent() {
             nextMode.charAt(0).toUpperCase() + nextMode.slice(1)
           );
         },
-        onReady: (ctrl: { cycleCamera: () => string }) => {
+        onReady: (ctrl: {
+          cycleCamera: () => string;
+          setWeather?: (w: WeatherMode) => void;
+          getSettings?: () => GameSettings;
+          updateSettings?: (patch: Partial<GameSettings>) => GameSettings;
+          setMuted?: (muted: boolean) => void;
+        }) => {
           cameraCycleRef.current = () => ctrl.cycleCamera();
+          if (ctrl.setWeather) {
+            weatherSetRef.current = ctrl.setWeather;
+          }
+          if (ctrl.getSettings) {
+            setGameSettings(ctrl.getSettings());
+          }
+          if (ctrl.updateSettings) {
+            settingsUpdateRef.current = ctrl.updateSettings;
+          }
+          if (ctrl.setMuted) {
+            muteSetRef.current = ctrl.setMuted;
+          }
         }
       };
 
@@ -293,6 +353,8 @@ function GameRoomContent() {
             room: isOfflineFreeRoam ? null : room,
             mapId,
             mode: raceMode,
+            carId,
+            weather: initialWeather,
             touchInputRef,
             callbacks
           });
@@ -315,8 +377,31 @@ function GameRoomContent() {
         cleanupGame?.();
       };
     },
-    [slug, mapId, raceMode, isOfflineFreeRoam]
+    [slug, mapId, raceMode, carId, initialWeather, isOfflineFreeRoam]
   );
+
+  function handleChangeWeather(nextW: WeatherMode) {
+    setWeather(nextW);
+    weatherSetRef.current?.(nextW);
+  }
+
+  function handleToggleMute() {
+    const next = !isMuted;
+    setIsMuted(next);
+    muteSetRef.current?.(next);
+  }
+
+  function handleUpdateSettings(patch: Partial<GameSettings>) {
+    if (settingsUpdateRef.current) {
+      setGameSettings(settingsUpdateRef.current(patch));
+      return;
+    }
+    setGameSettings((prev) => {
+      const next = { ...prev, ...patch };
+      saveGameSettings(next);
+      return next;
+    });
+  }
 
   function handleCycleCamera() {
     if (cameraCycleRef.current) {
@@ -409,15 +494,46 @@ function GameRoomContent() {
 
         <div className="flex items-center gap-2 sm:gap-3">
           {connectionState === 'connected' && (
-            <button
-              type="button"
-              onClick={handleCycleCamera}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] font-bold text-cyan-300 transition hover:bg-slate-800 sm:py-1.5"
-              title="Switch Camera (C)"
-            >
-              <Camera className="h-3.5 w-3.5" />
-              <span>{cameraLabel}</span>
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={handleCycleCamera}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] font-bold text-cyan-300 transition hover:bg-slate-800 sm:py-1.5"
+                title="Switch Camera (C)"
+              >
+                <Camera className="h-3.5 w-3.5" />
+                <span>{cameraLabel}</span>
+              </button>
+              {slug === 'car-race' && (
+                <>
+                  <button
+                    type="button"
+                    onClick={handleToggleMute}
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] font-bold text-slate-300 transition hover:bg-slate-800 sm:py-1.5"
+                    title={isMuted ? 'Unmute Audio' : 'Mute Audio'}
+                  >
+                    {isMuted ? (
+                      <VolumeX className="h-3.5 w-3.5 text-rose-400" />
+                    ) : (
+                      <Volume2 className="h-3.5 w-3.5 text-emerald-400" />
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowSettings((prev) => !prev)}
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-bold transition sm:py-1.5 ${
+                      showSettings
+                        ? 'border-cyan-400 bg-cyan-500/20 text-cyan-200'
+                        : 'border-slate-700 bg-slate-900 text-slate-300 hover:bg-slate-800'
+                    }`}
+                    title="Driving Assists & Sensitivity"
+                  >
+                    <SlidersHorizontal className="h-3.5 w-3.5" />
+                    <span className="hidden sm:inline">Assists</span>
+                  </button>
+                </>
+              )}
+            </>
           )}
           {isOfflineFreeRoam ? (
             <span className="rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 text-[10px] font-extrabold uppercase tracking-wider text-emerald-300 sm:px-3 sm:text-[11px]">
@@ -472,9 +588,160 @@ function GameRoomContent() {
           <div className="h-full w-full bg-slate-950" />
         )}
 
-        {/* Asphalt-Style Racing HUD */}
+            {/* Asphalt-Style Racing HUD */}
         {connectionState === 'connected' && (
           <>
+            {/* Wrecked Banner */}
+            {hud.isWrecked && (
+              <div className="pointer-events-none absolute inset-x-0 top-24 z-20 flex justify-center">
+                <div className="rounded-xl border border-rose-500/70 bg-rose-950/90 px-5 py-2 text-center shadow-2xl backdrop-blur-md">
+                  <p className="text-sm font-black uppercase tracking-widest text-rose-300">
+                    Vehicle Wrecked — Respawning...
+                  </p>
+                </div>
+              </div>
+            )}
+
+            {/* Live ABS / TCS / ESC Indicator Pills */}
+            {slug === 'car-race' && (hud.absActive || hud.tcsActive || hud.escActive) && (
+              <div className="pointer-events-none absolute left-1/2 top-16 z-10 flex -translate-x-1/2 items-center gap-1.5">
+                {hud.absActive && (
+                  <span className="rounded bg-amber-500/90 px-1.5 py-0.5 text-[10px] font-black text-slate-950">
+                    ABS
+                  </span>
+                )}
+                {hud.tcsActive && (
+                  <span className="rounded bg-cyan-400/90 px-1.5 py-0.5 text-[10px] font-black text-slate-950">
+                    TCS
+                  </span>
+                )}
+                {hud.escActive && (
+                  <span className="rounded bg-fuchsia-400/90 px-1.5 py-0.5 text-[10px] font-black text-slate-950">
+                    ESC
+                  </span>
+                )}
+              </div>
+            )}
+
+            {/* Driving Assists & Sensitivity Panel */}
+            {slug === 'car-race' && showSettings && (
+              <div className="absolute right-3 top-14 z-30 w-72 rounded-2xl border border-slate-700/80 bg-slate-950/95 p-4 text-xs text-slate-200 shadow-2xl backdrop-blur-xl">
+                <div className="mb-3 flex items-center justify-between">
+                  <span className="font-black uppercase tracking-wider text-cyan-300">
+                    Driving Assists
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowSettings(false)}
+                    className="rounded px-1.5 py-0.5 text-[11px] font-bold text-slate-400 hover:bg-slate-800 hover:text-white"
+                  >
+                    Close
+                  </button>
+                </div>
+
+                <div className="space-y-2.5">
+                  {(
+                    [
+                      ['abs', 'ABS (Anti-Lock Brakes)'],
+                      ['tcs', 'TCS (Traction Control)'],
+                      ['esc', 'ESC (Stability Control)']
+                    ] as const
+                  ).map(([key, label]) => (
+                    <label
+                      key={key}
+                      className="flex cursor-pointer items-center justify-between rounded-lg border border-slate-800 bg-slate-900/70 px-2.5 py-1.5"
+                    >
+                      <span className="font-semibold text-slate-200">{label}</span>
+                      <input
+                        type="checkbox"
+                        checked={gameSettings[key]}
+                        onChange={(e) =>
+                          handleUpdateSettings({ [key]: e.target.checked })
+                        }
+                        className="h-4 w-4 accent-cyan-400"
+                      />
+                    </label>
+                  ))}
+
+                  <div className="rounded-lg border border-slate-800 bg-slate-900/70 p-2.5">
+                    <div className="mb-1.5 flex items-center justify-between">
+                      <span className="font-semibold text-slate-200">
+                        Steering Assist
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-3 gap-1">
+                      {(['low', 'medium', 'high'] as SteeringAssistLevel[]).map(
+                        (lvl) => (
+                          <button
+                            key={lvl}
+                            type="button"
+                            onClick={() =>
+                              handleUpdateSettings({ steeringAssist: lvl })
+                            }
+                            className={`rounded-md py-1 text-[11px] font-bold uppercase transition ${
+                              gameSettings.steeringAssist === lvl
+                                ? 'bg-cyan-500 text-slate-950'
+                                : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                            }`}
+                          >
+                            {lvl}
+                          </button>
+                        )
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="rounded-lg border border-slate-800 bg-slate-900/70 p-2.5">
+                    <div className="mb-1 flex items-center justify-between">
+                      <span className="font-semibold text-slate-200">
+                        Sensitivity
+                      </span>
+                      <span className="font-mono font-bold text-cyan-300">
+                        {gameSettings.steeringSensitivity.toFixed(2)}x
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0.5}
+                      max={1.5}
+                      step={0.05}
+                      value={gameSettings.steeringSensitivity}
+                      onChange={(e) =>
+                        handleUpdateSettings({
+                          steeringSensitivity: Number(e.target.value)
+                        })
+                      }
+                      className="w-full accent-cyan-400"
+                    />
+                  </div>
+                  <div className="rounded-lg border border-slate-800 bg-slate-900/70 p-2.5">
+                    <div className="mb-1.5 flex items-center justify-between">
+                      <span className="font-semibold text-slate-200">
+                        Time &amp; Weather
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-4 gap-1">
+                      {(['day', 'dusk', 'night', 'rain'] as WeatherMode[]).map(
+                        (w) => (
+                          <button
+                            key={w}
+                            type="button"
+                            onClick={() => handleChangeWeather(w)}
+                            className={`rounded-md py-1 text-[10px] font-bold uppercase transition ${
+                              weather === w
+                                ? 'bg-cyan-500 text-slate-950'
+                                : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                            }`}
+                          >
+                            {w}
+                          </button>
+                        )
+                      )}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
             {/* Top-Left: Angled Position + Lap + Progress Bar (or Free Roam Badge) */}
             <div className="pointer-events-none absolute left-2.5 top-2.5 z-10 flex origin-top-left scale-90 flex-col gap-1.5 sm:left-5 sm:top-4 sm:scale-100">
               {isOfflineFreeRoam ? (
@@ -486,6 +753,28 @@ function GameRoomContent() {
                     <p className="text-sm font-black uppercase tracking-wider text-white">
                       Free Roam • {mapInfo.name}
                     </p>
+                    {typeof hud.health === 'number' && (
+                      <div className="mt-1.5 flex items-center gap-2">
+                        <span className="text-[9px] font-bold uppercase tracking-wider text-slate-400">
+                          Hull
+                        </span>
+                        <div className="h-1.5 w-28 overflow-hidden rounded-full bg-slate-800">
+                          <div
+                            className={`h-full transition-all duration-150 ${
+                              hud.health > 50
+                                ? 'bg-emerald-400'
+                                : hud.health > 25
+                                  ? 'bg-amber-400'
+                                  : 'bg-rose-500'
+                            }`}
+                            style={{ width: `${Math.max(0, Math.min(100, hud.health))}%` }}
+                          />
+                        </div>
+                        <span className="font-mono text-[10px] font-bold text-slate-200">
+                          {hud.health}%
+                        </span>
+                      </div>
+                    )}
                   </div>
                 </div>
               ) : (

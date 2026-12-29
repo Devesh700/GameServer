@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import type { TrackConfig, Vec2 } from '@gamehub/shared';
+import type { WeatherMode } from './types';
 
 export type CarRaceMapId = 'coastal-highway' | 'alpine-pass' | 'city-circuit';
 
@@ -7,10 +8,13 @@ export interface MapAtmosphere {
   skyTop: THREE.Color;
   skyHorizon: THREE.Color;
   fogColor: number;
+  fogNear: number;
+  fogFar: number;
   sunColor: number;
   sunIntensity: number;
   hemiSky: number;
   hemiGround: number;
+  lampIntensity: number;
 }
 
 export interface BoostPadVisual {
@@ -18,10 +22,28 @@ export interface BoostPadVisual {
   chevron: THREE.Mesh;
 }
 
+export type TrafficSignalState = 'green' | 'amber' | 'red';
+
+export interface TrafficLightNode {
+  x: number;
+  z: number;
+  angle: number;
+  cycleOffset: number;
+  state: TrafficSignalState;
+  redMat: THREE.MeshStandardMaterial;
+  amberMat: THREE.MeshStandardMaterial;
+  greenMat: THREE.MeshStandardMaterial;
+}
+
 export interface Track3DAssets {
   group: THREE.Group;
   boostPads: BoostPadVisual[];
   atmosphere: MapAtmosphere;
+  asphaltMat: THREE.MeshPhysicalMaterial;
+  waterMat: THREE.MeshPhysicalMaterial | null;
+  streetLampMat: THREE.MeshStandardMaterial;
+  trafficLights: TrafficLightNode[];
+  updateTrafficLights: (elapsedSec: number) => void;
   dispose: () => void;
 }
 
@@ -30,7 +52,53 @@ let cachedAsphaltBump: THREE.CanvasTexture | null = null;
 let cachedAsphaltRoughness: THREE.CanvasTexture | null = null;
 let cachedGrassAlbedo: THREE.CanvasTexture | null = null;
 
-export function getMapAtmosphere(mapId: CarRaceMapId): MapAtmosphere {
+export function getMapAtmosphere(
+  mapId: CarRaceMapId,
+  weather: WeatherMode = 'night'
+): MapAtmosphere {
+  if (weather === 'day') {
+    return {
+      skyTop: new THREE.Color(0x2d6cb5),
+      skyHorizon: new THREE.Color(0xa6c8e8),
+      fogColor: 0x9ec0de,
+      fogNear: 900,
+      fogFar: 3200,
+      sunColor: 0xfff3dc,
+      sunIntensity: 2.35,
+      hemiSky: 0x9fd0ff,
+      hemiGround: mapId === 'alpine-pass' ? 0x3b4438 : 0x363a35,
+      lampIntensity: 0.1
+    };
+  }
+  if (weather === 'dusk') {
+    return {
+      skyTop: new THREE.Color(0x1f2544),
+      skyHorizon: new THREE.Color(0xc96a4b),
+      fogColor: 0x875049,
+      fogNear: 750,
+      fogFar: 2700,
+      sunColor: 0xffa463,
+      sunIntensity: 1.75,
+      hemiSky: 0xa46b72,
+      hemiGround: 0x262124,
+      lampIntensity: 1.4
+    };
+  }
+  if (weather === 'rain') {
+    return {
+      skyTop: new THREE.Color(0x18212d),
+      skyHorizon: new THREE.Color(0x475569),
+      fogColor: 0x3e4c5e,
+      fogNear: 380,
+      fogFar: 1650,
+      sunColor: 0x94a3b8,
+      sunIntensity: 1.05,
+      hemiSky: 0x64748b,
+      hemiGround: 0x1e2530,
+      lampIntensity: 2.2
+    };
+  }
+
   // Moonlit twilight/night atmosphere so headlights, taillights & clearcoat shine
   switch (mapId) {
     case 'coastal-highway':
@@ -38,20 +106,26 @@ export function getMapAtmosphere(mapId: CarRaceMapId): MapAtmosphere {
         skyTop: new THREE.Color(0x060c1a),
         skyHorizon: new THREE.Color(0x162642),
         fogColor: 0x132238,
+        fogNear: 680,
+        fogFar: 2500,
         sunColor: 0xb8d0f0,
         sunIntensity: 1.25,
         hemiSky: 0x4b6a96,
-        hemiGround: 0x1b222c
+        hemiGround: 0x1b222c,
+        lampIntensity: 2.6
       };
     case 'alpine-pass':
       return {
         skyTop: new THREE.Color(0x070e1c),
         skyHorizon: new THREE.Color(0x1b2c44),
         fogColor: 0x17263a,
+        fogNear: 680,
+        fogFar: 2500,
         sunColor: 0xc2d8f5,
         sunIntensity: 1.2,
         hemiSky: 0x526f99,
-        hemiGround: 0x1a241f
+        hemiGround: 0x1a241f,
+        lampIntensity: 2.4
       };
     case 'city-circuit':
     default:
@@ -59,10 +133,13 @@ export function getMapAtmosphere(mapId: CarRaceMapId): MapAtmosphere {
         skyTop: new THREE.Color(0x080d18),
         skyHorizon: new THREE.Color(0x1a2538),
         fogColor: 0x152030,
+        fogNear: 680,
+        fogFar: 2500,
         sunColor: 0xc4d4eb,
         sunIntensity: 1.2,
         hemiSky: 0x4d6487,
-        hemiGround: 0x1c1f24
+        hemiGround: 0x1c1f24,
+        lampIntensity: 2.8
       };
   }
 }
@@ -288,12 +365,13 @@ function buildSplineRibbon(
 
 export function buildTrack3D(
   track: TrackConfig,
-  mapId: CarRaceMapId = 'city-circuit'
+  mapId: CarRaceMapId = 'city-circuit',
+  weather: WeatherMode = 'night'
 ): Track3DAssets {
   const group = new THREE.Group();
   const { worldWidth, worldHeight, roadWidth, waypoints, checkpoints, boostPads } =
     track;
-  const atmosphere = getMapAtmosphere(mapId);
+  const atmosphere = getMapAtmosphere(mapId, weather);
   const {
     map: asphaltMap,
     bumpMap: asphaltBump,
@@ -404,15 +482,18 @@ export function buildTrack3D(
     0.055,
     90
   );
-  const asphaltMat = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
+  const isRain = weather === 'rain';
+  const asphaltMat = new THREE.MeshPhysicalMaterial({
+    color: isRain ? 0xd4dce6 : 0xffffff,
     map: asphaltMap,
     bumpMap: asphaltBump,
     bumpScale: 0.35,
     roughnessMap: asphaltRough,
-    roughness: 0.68,
-    metalness: 0.14,
-    envMapIntensity: 0.85
+    roughness: isRain ? 0.22 : 0.68,
+    metalness: isRain ? 0.28 : 0.14,
+    clearcoat: isRain ? 0.92 : 0.08,
+    clearcoatRoughness: isRain ? 0.12 : 0.6,
+    envMapIntensity: isRain ? 1.55 : 0.85
   });
   const roadMesh = new THREE.Mesh(roadGeo, asphaltMat);
   roadMesh.receiveShadow = true;
@@ -610,15 +691,138 @@ export function buildTrack3D(
     group.add(trunkInst, lowerCanopyInst, upperCanopyInst);
   }
 
-  // 7. Map-Specific Environments
+  // 7. Roadside Guardrails, Signs, LOD Streetlights & Map-Specific Environments
+  const streetLampMat = new THREE.MeshStandardMaterial({
+    color: 0xfff3c4,
+    emissive: 0xffd27d,
+    emissiveIntensity: atmosphere.lampIntensity,
+    roughness: 0.2
+  });
+
+  // Instanced roadside guardrail posts along spline
+  const railCount = 72;
+  const railPostInst = new THREE.InstancedMesh(
+    new THREE.BoxGeometry(2.2, 7.5, 2.2),
+    new THREE.MeshStandardMaterial({ color: 0x64748b, metalness: 0.7, roughness: 0.35 }),
+    railCount
+  );
+  const railBeamInst = new THREE.InstancedMesh(
+    new THREE.BoxGeometry(22, 2.0, 1.4),
+    new THREE.MeshStandardMaterial({ color: 0x94a3b8, metalness: 0.75, roughness: 0.3 }),
+    railCount
+  );
+  for (let i = 0; i < railCount; i++) {
+    const t = i / railCount;
+    const pt = curve.getPointAt(t);
+    const tan = curve.getTangentAt(t);
+    const angle = Math.atan2(tan.z, tan.x);
+    const normalX = -tan.z;
+    const normalZ = tan.x;
+    const offset = roadWidth * 0.5 + 18;
+    const rx = pt.x + normalX * offset;
+    const rz = pt.z + normalZ * offset;
+
+    dummy.position.set(rx, 3.7, rz);
+    dummy.rotation.set(0, -angle, 0);
+    dummy.scale.set(1, 1, 1);
+    dummy.updateMatrix();
+    railPostInst.setMatrixAt(i, dummy.matrix);
+
+    dummy.position.set(rx, 5.4, rz);
+    dummy.updateMatrix();
+    railBeamInst.setMatrixAt(i, dummy.matrix);
+  }
+  railPostInst.instanceMatrix.needsUpdate = true;
+  railBeamInst.instanceMatrix.needsUpdate = true;
+  group.add(railPostInst, railBeamInst);
+
+  // LOD Streetlights (18 around the circuit)
+  const poleGeo = new THREE.CylinderGeometry(1.0, 1.4, 34, 6);
+  const armGeo = new THREE.BoxGeometry(10, 1.1, 1.2);
+  const lampHeadGeo = new THREE.BoxGeometry(4.5, 1.0, 2.2);
+  const poleMat = new THREE.MeshStandardMaterial({
+    color: 0x475569,
+    metalness: 0.75,
+    roughness: 0.35
+  });
+  for (let i = 0; i < 18; i++) {
+    const t = i / 18;
+    const pt = curve.getPointAt(t);
+    const tan = curve.getTangentAt(t);
+    const angle = Math.atan2(tan.z, tan.x);
+    const side = i % 2 === 0 ? 1 : -1;
+    const offset = (roadWidth * 0.5 + 16) * side;
+
+    const lod = new THREE.LOD();
+    lod.position.set(pt.x - tan.z * offset, 0, pt.z + tan.x * offset);
+    lod.rotation.y = -angle + (side > 0 ? Math.PI / 2 : -Math.PI / 2);
+
+    const hi = new THREE.Group();
+    const pole = new THREE.Mesh(poleGeo, poleMat);
+    pole.position.y = 17;
+    const arm = new THREE.Mesh(armGeo, poleMat);
+    arm.position.set(4.5, 33.5, 0);
+    const bulb = new THREE.Mesh(lampHeadGeo, streetLampMat);
+    bulb.position.set(8.5, 32.8, 0);
+    hi.add(pole, arm, bulb);
+
+    const lo = new THREE.Mesh(poleGeo, poleMat);
+    lo.position.y = 17;
+
+    lod.addLevel(hi, 0);
+    lod.addLevel(lo, 480);
+    group.add(lod);
+  }
+
+  // Instanced Roadside Signs (Speed Limit & Curve Chevrons)
+  const signCount = 12;
+  const signPostInst = new THREE.InstancedMesh(
+    new THREE.CylinderGeometry(0.7, 0.7, 18, 6),
+    poleMat,
+    signCount
+  );
+  const signFaceInst = new THREE.InstancedMesh(
+    new THREE.BoxGeometry(1.0, 7.5, 7.5),
+    new THREE.MeshStandardMaterial({
+      color: 0xf59e0b,
+      emissive: 0x78350f,
+      emissiveIntensity: 0.35,
+      roughness: 0.4
+    }),
+    signCount
+  );
+  for (let i = 0; i < signCount; i++) {
+    const t = (i + 0.35) / signCount;
+    const pt = curve.getPointAt(t);
+    const tan = curve.getTangentAt(t);
+    const angle = Math.atan2(tan.z, tan.x);
+    const offset = roadWidth * 0.5 + 24;
+    const sx = pt.x - tan.z * offset;
+    const sz = pt.z + tan.x * offset;
+    dummy.position.set(sx, 9, sz);
+    dummy.rotation.set(0, -angle, 0);
+    dummy.scale.set(1, 1, 1);
+    dummy.updateMatrix();
+    signPostInst.setMatrixAt(i, dummy.matrix);
+    dummy.position.set(sx, 16, sz);
+    dummy.updateMatrix();
+    signFaceInst.setMatrixAt(i, dummy.matrix);
+  }
+  signPostInst.instanceMatrix.needsUpdate = true;
+  signFaceInst.instanceMatrix.needsUpdate = true;
+  group.add(signPostInst, signFaceInst);
+
+  let waterMat: THREE.MeshPhysicalMaterial | null = null;
+  const trafficLights: TrafficLightNode[] = [];
+
   if (mapId === 'coastal-highway') {
     const waterGeo = new THREE.PlaneGeometry(4600, 1900);
-    const waterMat = new THREE.MeshPhysicalMaterial({
-      color: 0x0f2d44,
+    waterMat = new THREE.MeshPhysicalMaterial({
+      color: weather === 'day' ? 0x0e5a8a : 0x0f2d44,
       metalness: 0.92,
-      roughness: 0.06,
-      clearcoat: 0.9,
-      envMapIntensity: 1.5
+      roughness: 0.05,
+      clearcoat: 1.0,
+      envMapIntensity: 1.65
     });
     const water = new THREE.Mesh(waterGeo, waterMat);
     water.rotation.x = -Math.PI / 2;
@@ -641,7 +845,8 @@ export function buildTrack3D(
     cliffInst.instanceMatrix.needsUpdate = true;
     group.add(cliffInst);
   } else if (mapId === 'alpine-pass') {
-    const peakCount = 20;
+    // Sheer cliff edge rocks & mountain peaks
+    const peakCount = 22;
     const peakInst = new THREE.InstancedMesh(
       new THREE.ConeGeometry(1, 1, 6),
       new THREE.MeshStandardMaterial({ color: 0x3b444e, roughness: 0.9 }),
@@ -654,10 +859,10 @@ export function buildTrack3D(
     );
     for (let i = 0; i < peakCount; i++) {
       const a = (i / peakCount) * Math.PI * 2;
-      const dist = 1220 + (i % 3) * 210;
+      const dist = 1120 + (i % 3) * 210;
       const px = worldWidth / 2 + Math.cos(a) * dist;
       const pz = worldHeight / 2 + Math.sin(a) * dist;
-      const h = 380 + (i % 4) * 120;
+      const h = 390 + (i % 4) * 120;
       const r = 240 + (i % 3) * 70;
 
       dummy.position.set(px, h / 2, pz);
@@ -674,6 +879,7 @@ export function buildTrack3D(
     snowInst.instanceMatrix.needsUpdate = true;
     group.add(peakInst, snowInst);
   } else {
+    // City Circuit: Glass Skyscrapers + 3 Intersections with Crosswalks & Traffic Lights
     const buildingCount = 18;
     const glassInst = new THREE.InstancedMesh(
       new THREE.BoxGeometry(1, 1, 1),
@@ -703,7 +909,117 @@ export function buildTrack3D(
     }
     glassInst.instanceMatrix.needsUpdate = true;
     group.add(glassInst);
+
+    // 3 Intersections with Zebra Crosswalks & Animated Traffic Lights
+    const stripeMat = new THREE.MeshStandardMaterial({
+      color: 0xe2e8f0,
+      roughness: 0.78
+    });
+    const intersectionTs = [0.22, 0.52, 0.8];
+    intersectionTs.forEach((tVal, idx) => {
+      const pt = curve.getPointAt(tVal);
+      const tan = curve.getTangentAt(tVal);
+      const angle = Math.atan2(tan.z, tan.x);
+
+      // Zebra Crosswalk Stripes
+      const cwGroup = new THREE.Group();
+      cwGroup.position.set(pt.x, 0.08, pt.z);
+      cwGroup.rotation.y = -angle;
+      for (let s = -4; s <= 4; s++) {
+        const stripe = new THREE.Mesh(
+          new THREE.PlaneGeometry(24, 5.5),
+          stripeMat
+        );
+        stripe.rotation.x = -Math.PI / 2;
+        stripe.position.set(0, 0, s * 14);
+        cwGroup.add(stripe);
+      }
+      group.add(cwGroup);
+
+      // Traffic Light Gantry Post
+      const redMat = new THREE.MeshStandardMaterial({
+        color: 0x7f1d1d,
+        emissive: 0xef4444,
+        emissiveIntensity: 0.1
+      });
+      const amberMat = new THREE.MeshStandardMaterial({
+        color: 0x78350f,
+        emissive: 0xf59e0b,
+        emissiveIntensity: 0.1
+      });
+      const greenMat = new THREE.MeshStandardMaterial({
+        color: 0x14532d,
+        emissive: 0x22c55e,
+        emissiveIntensity: 2.2
+      });
+
+      const tlGroup = new THREE.Group();
+      const sideX = pt.x - tan.z * (roadWidth * 0.5 + 14);
+      const sideZ = pt.z + tan.x * (roadWidth * 0.5 + 14);
+      tlGroup.position.set(sideX, 0, sideZ);
+      tlGroup.rotation.y = -angle;
+
+      const tlPole = new THREE.Mesh(
+        new THREE.CylinderGeometry(1.2, 1.5, 36, 8),
+        poleMat
+      );
+      tlPole.position.y = 18;
+      const tlArm = new THREE.Mesh(
+        new THREE.BoxGeometry(2.0, 2.0, 32),
+        poleMat
+      );
+      tlArm.position.set(0, 35, -14);
+      const housing = new THREE.Mesh(
+        new THREE.BoxGeometry(3.2, 13, 4.8),
+        new THREE.MeshStandardMaterial({ color: 0x18181b, roughness: 0.6 })
+      );
+      housing.position.set(0, 31, -24);
+
+      const lensGeo = new THREE.SphereGeometry(1.3, 10, 10);
+      const rLens = new THREE.Mesh(lensGeo, redMat);
+      rLens.position.set(-1.6, 34.5, -24);
+      const aLens = new THREE.Mesh(lensGeo, amberMat);
+      aLens.position.set(-1.6, 31.0, -24);
+      const gLens = new THREE.Mesh(lensGeo, greenMat);
+      gLens.position.set(-1.6, 27.5, -24);
+
+      tlGroup.add(tlPole, tlArm, housing, rLens, aLens, gLens);
+      group.add(tlGroup);
+
+      trafficLights.push({
+        x: pt.x,
+        z: pt.z,
+        angle,
+        cycleOffset: idx * 5.0,
+        state: 'green',
+        redMat,
+        amberMat,
+        greenMat
+      });
+    });
   }
+
+  const updateTrafficLights = (elapsedSec: number) => {
+    for (const tl of trafficLights) {
+      const cycle = (elapsedSec + tl.cycleOffset) % 14;
+      if (cycle < 7) {
+        tl.state = 'green';
+        tl.greenMat.emissiveIntensity = 2.6;
+        tl.amberMat.emissiveIntensity = 0.08;
+        tl.redMat.emissiveIntensity = 0.08;
+      } else if (cycle < 9) {
+        tl.state = 'amber';
+        tl.greenMat.emissiveIntensity = 0.08;
+        tl.amberMat.emissiveIntensity = 2.6;
+        tl.redMat.emissiveIntensity = 0.08;
+      } else {
+        tl.state = 'red';
+        tl.greenMat.emissiveIntensity = 0.08;
+        tl.amberMat.emissiveIntensity = 0.08;
+        tl.redMat.emissiveIntensity = 2.8;
+      }
+    }
+  };
 
   const dispose = () => {
     group.traverse((obj) => {
@@ -718,5 +1034,15 @@ export function buildTrack3D(
     });
   };
 
-  return { group, boostPads: boostPadVisuals, atmosphere, dispose };
+  return {
+    group,
+    boostPads: boostPadVisuals,
+    atmosphere,
+    asphaltMat,
+    waterMat,
+    streetLampMat,
+    trafficLights,
+    updateTrafficLights,
+    dispose
+  };
 }

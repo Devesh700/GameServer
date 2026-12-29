@@ -9,7 +9,8 @@ import {
   KeyRound,
   ArrowRight,
   MapPin,
-  Flag
+  Flag,
+  Car
 } from 'lucide-react';
 import {
   MAP_CATALOG,
@@ -35,6 +36,8 @@ export function GameLobbyModal({ game, onClose }: GameLobbyModalProps) {
   const [roomCodeInput, setRoomCodeInput] = useState('');
   const [selectedMap, setSelectedMap] = useState<MapId>('coastal-highway');
   const [selectedMode, setSelectedMode] = useState<GameMode>('circuit');
+  const [selectedCar, setSelectedCar] = useState<'sports' | 'sedan' | 'suv' | 'police'>('sports');
+  const [selectedWeather, setSelectedWeather] = useState<'day' | 'dusk' | 'night' | 'rain'>('night');
   const [selectedColor, setSelectedColor] = useState<string>(() =>
     getSavedVehicleColor()
   );
@@ -51,7 +54,7 @@ export function GameLobbyModal({ game, onClose }: GameLobbyModalProps) {
     if (!game) return;
     onClose();
     router.push(
-      `/games/${game.slug}?mode=quick&map=${selectedMap}&raceMode=${selectedMode}`
+      `/games/${game.slug}?mode=quick&map=${selectedMap}&raceMode=${selectedMode}&car=${selectedCar}&weather=${selectedWeather}`
     );
   }
 
@@ -60,7 +63,7 @@ export function GameLobbyModal({ game, onClose }: GameLobbyModalProps) {
     const code = generateRoomCode();
     onClose();
     router.push(
-      `/games/${game.slug}?mode=private&code=${code}&map=${selectedMap}&raceMode=${selectedMode}`
+      `/games/${game.slug}?mode=private&code=${code}&map=${selectedMap}&raceMode=${selectedMode}&car=${selectedCar}&weather=${selectedWeather}`
     );
   }
 
@@ -78,7 +81,7 @@ export function GameLobbyModal({ game, onClose }: GameLobbyModalProps) {
     setError(null);
     onClose();
     router.push(
-      `/games/${game.slug}?mode=private&code=${normalized}&map=${selectedMap}&raceMode=${selectedMode}`
+      `/games/${game.slug}?mode=private&code=${normalized}&map=${selectedMap}&raceMode=${selectedMode}&car=${selectedCar}&weather=${selectedWeather}`
     );
   }
 
@@ -154,6 +157,67 @@ export function GameLobbyModal({ game, onClose }: GameLobbyModalProps) {
             })}
           </div>
         </div>
+
+        {/* Car Class Selector (Car Race only) */}
+        {game.slug === 'car-race' && (
+          <div className="mt-4">
+            <p className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-slate-400">
+              <Car className="h-3.5 w-3.5 text-cyan-400" />
+              Vehicle Class
+            </p>
+            <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4">
+              {(
+                [
+                  { id: 'sports', name: 'Apex GT Coupe', tag: 'Fast • Agile' },
+                  { id: 'sedan', name: 'Strada RS Sedan', tag: 'Balanced' },
+                  { id: 'suv', name: 'Terra V8 SUV', tag: 'Heavy • Tough' },
+                  { id: 'police', name: 'Interceptor', tag: 'Pursuit Spec' }
+                ] as const
+              ).map((c) => {
+                const active = selectedCar === c.id;
+                return (
+                  <button
+                    key={c.id}
+                    type="button"
+                    onClick={() => setSelectedCar(c.id)}
+                    className={`flex flex-col items-start rounded-xl border p-2.5 text-left transition ${
+                      active
+                        ? 'border-cyan-400 bg-cyan-500/10 text-white'
+                        : 'border-slate-800 bg-slate-950 text-slate-300 hover:border-slate-700'
+                    }`}
+                  >
+                    <span className="text-[11px] font-bold">{c.name}</span>
+                    <span className="mt-0.5 text-[10px] text-slate-400">
+                      {c.tag}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="mt-3 flex items-center justify-between gap-2">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                Time &amp; Weather
+              </span>
+              <div className="grid grid-cols-4 gap-1.5">
+                {(['day', 'dusk', 'night', 'rain'] as const).map((w) => (
+                  <button
+                    key={w}
+                    type="button"
+                    onClick={() => setSelectedWeather(w)}
+                    className={`rounded-lg border px-2.5 py-1 text-[11px] font-bold uppercase transition ${
+                      selectedWeather === w
+                        ? 'border-cyan-400 bg-cyan-500/15 text-cyan-300'
+                        : 'border-slate-800 bg-slate-950 text-slate-400 hover:border-slate-700'
+                    }`}
+                  >
+                    {w}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* Mode Selector */}
         <div className="mt-4">
