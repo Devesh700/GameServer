@@ -71,6 +71,7 @@ interface LocalPredictionState {
   angle: number;
   speed: number;
   steerSmoothed: number;
+  steerAngle: number;
   boostFuel: number;
   isBoosting: boolean;
   isDrifting: boolean;
@@ -380,6 +381,7 @@ export class CarRaceGame {
     angle: 0,
     speed: 0,
     steerSmoothed: 0,
+    steerAngle: 0,
     boostFuel: 100,
     isBoosting: false,
     isDrifting: false,
@@ -424,8 +426,14 @@ export class CarRaceGame {
   private slowMoTimer = 0;
   private isPortrait = false;
   private lowFpsTimer = 0;
-  private camPos = new THREE.Vector3();
-  private camTarget = new THREE.Vector3();
+  private smoothedFps = 60;
+  private smoothedFrameMs = 16.6;
+  private isTabPaused = false;
+  private readonly camPos = new THREE.Vector3();
+  private readonly camTarget = new THREE.Vector3();
+  private readonly desiredPosVec = new THREE.Vector3();
+  private readonly desiredTargetVec = new THREE.Vector3();
+  private readonly radarBlipsBuf: RadarBlip[] = [];
   private camInitialized = false;
 
   private rafId = 0;
@@ -462,7 +470,8 @@ export class CarRaceGame {
 
     const width = this.container.clientWidth || 1280;
     const height = this.container.clientHeight || 720;
-    this.isPortrait = height > width;
+    this.isPortrait =
+      window.matchMedia('(orientation: portrait)').matches || height > width;
 
     // WebGL Renderer with ACES Filmic Tone Mapping & PCF Soft Shadows
     this.renderer = new THREE.WebGLRenderer({
@@ -570,7 +579,6 @@ export class CarRaceGame {
 
     // Modular Settings, Unified Input (Keyboard/Gamepad/Touch/Gyro) & Cannon-es Physics
     this.settings = loadGameSettings();
-    this.applyGraphicsQuality();
     this.inputManager = new InputManager({
       touchInputRef: this.touchInputRef,
       settings: this.settings,
@@ -586,6 +594,9 @@ export class CarRaceGame {
     // Unlock Web Audio on first user gesture
     window.addEventListener('pointerdown', this.handleAudioUnlock, { once: true });
     window.addEventListener('keydown', this.handleAudioUnlock, { once: true });
+    window.addEventListener('orientationchange', this.handleOrientationResize);
+    window.addEventListener('resize', this.handleOrientationResize);
+    document.addEventListener('visibilitychange', this.handleVisibilityChange);
 
     // Camera Orbit & Resize listeners
     const canvas = this.renderer.domElement;
@@ -597,6 +608,7 @@ export class CarRaceGame {
 
     this.resizeObserver = new ResizeObserver(() => this.handleResize());
     this.resizeObserver.observe(this.container);
+    this.applyGraphicsQuality();
 
     // Expose camera & settings controls to React HUD
     this.callbacks?.onReady?.({
@@ -606,7 +618,8 @@ export class CarRaceGame {
       getSettings: () => ({ ...this.settings }),
       updateSettings: (patch: Partial<GameSettings>) => this.updateSettings(patch),
       setMuted: (muted: boolean) => this.soundEngine.setMuted(muted),
-      restartPursuit: () => this.restartPursuit()
+      restartPursuit: () => this.restartPursuit(),
+      calibrateGyro: () => this.inputManager.calibrateGyro()
     });
 
     // Initialize either Offline Free Roam OR Colyseus room sync
@@ -709,18 +722,63 @@ export class CarRaceGame {
     return { ...this.settings };
   }
 
+  private readonly handleVisibilityChange = (): void => {
+    if (this.isDestroyed) return;
+    if (document.hidden) {
+      this.isTabPaused = true;
+      cancelAnimationFrame(this.rafId);
+      this.soundEngine.setMuted(true);
+    } else {
+      this.isTabPaused = false;
+      this.lastFrameTime = performance.now();
+      this.soundEngine.setMuted(false);
+      this.rafId = requestAnimationFrame(this.loop);
+    }
+  };
+
   private applyGraphicsQuality(): void {
     const q = this.settings.graphicsQuality;
-    const maxDpr = q === 'high' ? 2 : q === 'medium' ? 1.35 : 0.9;
+    const isMobile =
+      typeof window !== 'undefined' &&
+      (window.matchMedia('(pointer: coarse)').matches || window.innerWidth < 1024);
+    const maxDpr =
+      q === 'high'
+        ? isMobile
+          ? 1.5
+          : 2
+        : q === 'medium'
+          ? isMobile
+            ? 1.25
+            : 1.5
+          : 0.9;
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, maxDpr));
-    this.renderer.shadowMap.enabled = q !== 'low';
-    this.sunLight.castShadow = q !== 'low';
+
+    const enableShadows = q !== 'low';
+    this.renderer.shadowMap.enabled = enableShadows;
+    this.sunLight.castShadow = enableShadows;
+    const targetShadowSize = q === 'high' ? 2048 : 1024;
+    if (this.sunLight.shadow.mapSize.width !== targetShadowSize) {
+      this.sunLight.shadow.mapSize.set(targetShadowSize, targetShadowSize);
+      this.sunLight.shadow.map?.dispose();
+      this.sunLight.shadow.map = null;
+    }
 
     const atm = getMapAtmosphere(this.mapId, this.weather);
-    const farScale = q === 'high' ? 1.0 : q === 'medium' ? 0.8 : 0.58;
+    const farScale = q === 'high' ? 1.0 : q === 'medium' ? 0.78 : 0.55;
     if (this.scene.fog instanceof THREE.Fog) {
       this.scene.fog.near = atm.fogNear * farScale;
       this.scene.fog.far = atm.fogFar * farScale;
+    }
+
+    this.policeAI.setQualityCap(q === 'low' ? 5 : q === 'medium' ? 8 : 10);
+
+    // Reduce visible traffic density on low quality
+    if (this.trafficManager) {
+      const maxTraffic = q === 'low' ? 3 : q === 'medium' ? 5 : 7;
+      this.trafficManager.vehicles.forEach((v, idx) => {
+        const vis = this.visuals.get(v.id);
+        if (vis) vis.mesh.root.visible = idx < maxTraffic;
+      });
     }
   }
 
@@ -849,11 +907,16 @@ export class CarRaceGame {
     });
   }
 
+  private readonly handleOrientationResize = (): void => {
+    setTimeout(() => this.handleResize(), 60);
+  };
+
   private handleResize(): void {
     if (this.isDestroyed) return;
     const width = this.container.clientWidth || 1280;
     const height = this.container.clientHeight || 720;
-    this.isPortrait = height > width;
+    this.isPortrait =
+      window.matchMedia('(orientation: portrait)').matches || height > width;
     this.camera.aspect = width / height;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(width, height);
@@ -1007,6 +1070,7 @@ export class CarRaceGame {
     this.localPred.vx = Math.cos(snap.angle) * snap.speed;
     this.localPred.vy = Math.sin(snap.angle) * snap.speed;
     this.localPred.steerSmoothed = 0;
+    this.localPred.steerAngle = 0;
     this.localPred.boostFuel = snap.boostFuel;
     this.localPred.isBoosting = false;
     this.localPred.isDrifting = false;
@@ -1023,12 +1087,8 @@ export class CarRaceGame {
     this.physicsEngine.resetPose(snap.x, snap.y, snap.angle, snap.speed);
   }
 
-  private sampleInput(): Omit<PlayerInput, 'seq'> {
-    const speedRatio = Math.min(
-      1,
-      Math.abs(this.localPred.speed) / Math.max(1, this.physicsCfg.maxSpeed)
-    );
-    return this.inputManager.sample(speedRatio, this.localPred.slipAngleRad);
+  private sampleInput(dt = 0.016): Omit<PlayerInput, 'seq'> {
+    return this.inputManager.sample(dt, this.localPred.slipAngleRad);
   }
 
   private maybeSendInput(
@@ -1136,6 +1196,7 @@ export class CarRaceGame {
     this.localPred.angle = out.angle;
     this.localPred.speed = out.speed;
     this.localPred.steerSmoothed = input.steer;
+    this.localPred.steerAngle = out.steerAngle;
     this.localPred.boostFuel = out.boostFuel;
     this.localPred.isBoosting = out.isBoosting;
     this.localPred.isDrifting = out.isDrifting;
@@ -1512,7 +1573,7 @@ export class CarRaceGame {
           miniTurbo ||
           this.localPred.speed > this.physicsCfg.maxSpeed * 1.05;
         braking = input.brake;
-        steerVisual = -this.localPred.steerSmoothed * 0.34;
+        steerVisual = -this.localPred.steerAngle;
 
         if (
           this.localPred.isDrifting &&
@@ -1674,8 +1735,8 @@ export class CarRaceGame {
       this.speedLines.scale.set(pulse, pulse, 1);
     }
 
-    const desiredPos = new THREE.Vector3();
-    const desiredTarget = new THREE.Vector3();
+    const desiredPos = this.desiredPosVec;
+    const desiredTarget = this.desiredTargetVec;
     const carFx = Math.cos(baseAngle);
     const carFz = Math.sin(baseAngle);
 
@@ -1818,33 +1879,48 @@ export class CarRaceGame {
       ? Math.round(this.localPred.driftCharge)
       : Math.round(local?.driftCharge ?? 0);
 
-    const radarBlips: RadarBlip[] = [];
+    const radarBlips = this.radarBlipsBuf;
+    radarBlips.length = 0;
     if (this.isOfflineFreeRoam) {
       const range = 480;
       const cosA = Math.cos(-this.localPred.angle - Math.PI / 2);
       const sinA = Math.sin(-this.localPred.angle - Math.PI / 2);
-      const pushBlip = (wx: number, wz: number, kind: RadarBlip['kind']) => {
-        const rx = wx - this.localPred.x;
-        const rz = wz - this.localPred.y;
-        const dist = Math.hypot(rx, rz);
-        if (dist > range) return;
-        const lx = (rx * cosA - rz * sinA) / range;
-        const lz = (rx * sinA + rz * cosA) / range;
+      for (let i = 0; i < this.policeAI.units.length; i++) {
+        const u = this.policeAI.units[i];
+        if (!u.active || u.isWrecked) continue;
+        const rx = u.x - this.localPred.x;
+        const rz = u.y - this.localPred.y;
+        if (rx * rx + rz * rz > range * range) continue;
         radarBlips.push({
-          dx: Number(lx.toFixed(2)),
-          dz: Number(lz.toFixed(2)),
-          kind
+          dx: Math.round(((rx * cosA - rz * sinA) / range) * 100) / 100,
+          dz: Math.round(((rx * sinA + rz * cosA) / range) * 100) / 100,
+          kind: 'police'
         });
-      };
-      for (const u of this.policeAI.units) {
-        if (!u.isWrecked) pushBlip(u.x, u.y, 'police');
       }
-      for (const st of this.policeAI.spikeStrips) {
-        if (!st.triggered) pushBlip(st.x, st.z, 'spike');
+      for (let i = 0; i < this.policeAI.spikeStrips.length; i++) {
+        const st = this.policeAI.spikeStrips[i];
+        if (st.triggered) continue;
+        const rx = st.x - this.localPred.x;
+        const rz = st.z - this.localPred.y;
+        if (rx * rx + rz * rz > range * range) continue;
+        radarBlips.push({
+          dx: Math.round(((rx * cosA - rz * sinA) / range) * 100) / 100,
+          dz: Math.round(((rx * sinA + rz * cosA) / range) * 100) / 100,
+          kind: 'spike'
+        });
       }
       if (this.trafficManager) {
-        for (const t of this.trafficManager.vehicles) {
-          if (!t.isWrecked) pushBlip(t.x, t.y, 'traffic');
+        for (let i = 0; i < this.trafficManager.vehicles.length; i++) {
+          const t = this.trafficManager.vehicles[i];
+          if (t.isWrecked) continue;
+          const rx = t.x - this.localPred.x;
+          const rz = t.y - this.localPred.y;
+          if (rx * rx + rz * rz > range * range) continue;
+          radarBlips.push({
+            dx: Math.round(((rx * cosA - rz * sinA) / range) * 100) / 100,
+            dz: Math.round(((rx * sinA + rz * cosA) / range) * 100) / 100,
+            kind: 'traffic'
+          });
         }
       }
     }
@@ -1886,10 +1962,18 @@ export class CarRaceGame {
       bustProgress: Math.round(this.bustProgress * 100),
       isBusted: this.isBusted,
       radioChatter: this.radioChatter,
-      policeCount: this.policeAI.units.filter((u) => !u.isWrecked).length,
+      policeCount: this.policeAI.getActiveNonWreckedCount(),
       chaseScore: scoreBreakdown,
-      radarBlips,
-      playerAngle: this.localPred.angle
+      radarBlips: [...radarBlips],
+      playerAngle: this.localPred.angle,
+      debugStats: {
+        fps: Math.round(this.smoothedFps),
+        frameMs: Math.round(this.smoothedFrameMs * 10) / 10,
+        drawCalls: this.renderer.info.render.calls,
+        activePolice: this.policeAI.getActiveCount(),
+        physicsBodies: this.physicsEngine.world.bodies.length,
+        quality: this.settings.graphicsQuality
+      }
     };
 
     const sig = `${hud.lap}|${hud.totalLaps}|${hud.position}|${hud.totalRacers}|${hud.speed}|${hud.gear}|${hud.boostFuel}|${hud.phase}|${hud.countdown}|${hud.isDrifting ? 1 : 0}|${hud.driftCharge}|${hud.cameraMode}|${hud.absActive ? 1 : 0}|${hud.tcsActive ? 1 : 0}|${hud.escActive ? 1 : 0}|${hud.health}|${hud.isWrecked ? 1 : 0}|${hud.wantedStars}|${hud.lastViolation?.id ?? 0}|${hud.evadeProgress}|${hud.bustProgress}|${hud.isBusted ? 1 : 0}|${hud.radioChatter ?? ''}|${hud.policeCount}|${scoreBreakdown?.totalScore ?? 0}|${radarBlips.length}`;
@@ -1903,12 +1987,16 @@ export class CarRaceGame {
   }
 
   private readonly loop = (now: number): void => {
-    if (this.isDestroyed) return;
+    if (this.isDestroyed || this.isTabPaused) return;
     this.rafId = requestAnimationFrame(this.loop);
 
     const deltaMs = now - this.lastFrameTime;
     this.lastFrameTime = now;
     const rawDt = Math.min(Math.max(deltaMs, 0), 50) / 1000;
+    if (deltaMs > 0 && deltaMs < 200) {
+      this.smoothedFrameMs = lerp(this.smoothedFrameMs, deltaMs, 0.12);
+      this.smoothedFps = lerp(this.smoothedFps, 1000 / Math.max(1, deltaMs), 0.12);
+    }
 
     // Auto-downscale graphics quality if FPS stays below 40 for 3.5s
     if (rawDt > 0.025 && this.settings.graphicsQuality !== 'low') {
@@ -1933,7 +2021,7 @@ export class CarRaceGame {
     this.elapsedTime += dt;
     this.skyUniforms.uTime.value = this.elapsedTime;
 
-    const input = this.sampleInput();
+    const input = this.sampleInput(dt);
     if (this.phase === 'racing') {
       if (this.isOfflineFreeRoam) {
         this.stepOfflineTraffic(dt);
@@ -2094,6 +2182,9 @@ export class CarRaceGame {
     this.inputManager.dispose();
     this.soundEngine.dispose();
     this.policeAI.clearAll();
+    document.removeEventListener('visibilitychange', this.handleVisibilityChange);
+    window.removeEventListener('orientationchange', this.handleOrientationResize);
+    window.removeEventListener('resize', this.handleOrientationResize);
     window.removeEventListener('pointerdown', this.handleAudioUnlock);
     window.removeEventListener('keydown', this.handleAudioUnlock);
 

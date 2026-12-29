@@ -52,6 +52,14 @@ export interface CarRaceHudState {
   chaseScore?: ChaseScoreBreakdown;
   radarBlips?: RadarBlip[];
   playerAngle?: number;
+  debugStats?: {
+    fps: number;
+    frameMs: number;
+    drawCalls: number;
+    activePolice: number;
+    physicsBodies: number;
+    quality: string;
+  };
 }
 
 export interface CarRaceControls {
@@ -62,6 +70,7 @@ export interface CarRaceControls {
   updateSettings: (patch: Partial<GameSettings>) => GameSettings;
   setMuted?: (muted: boolean) => void;
   restartPursuit?: () => void;
+  calibrateGyro?: () => void;
 }
 
 export interface CarRaceCallbacks {

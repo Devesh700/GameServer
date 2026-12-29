@@ -28,6 +28,14 @@ interface TouchControlsProps {
    * Optional callback to cycle camera mode from touch button.
    */
   onCycleCamera?: () => void;
+  /**
+   * Optional callback to toggle between wheel & gyro steering.
+   */
+  onToggleSteeringMode?: () => void;
+  /**
+   * Optional callback to calibrate gyroscope zero-tilt angle.
+   */
+  onCalibrateGyro?: () => void;
 }
 
 export function TouchControls({
@@ -35,10 +43,13 @@ export function TouchControls({
   onChange,
   forceShow = false,
   steeringMode = 'wheel',
-  onCycleCamera
+  onCycleCamera,
+  onToggleSteeringMode,
+  onCalibrateGyro
 }: TouchControlsProps) {
   const [autoAccel, setAutoAccel] = useState(true);
   const [isTouchDevice, setIsTouchDevice] = useState(false);
+  const [isPortrait, setIsPortrait] = useState(false);
   const [gyroReady, setGyroReady] = useState(false);
 
   const wheelRef = useRef<HTMLDivElement | null>(null);
@@ -63,14 +74,26 @@ export function TouchControls({
   }
 
   useEffect(() => {
-    const coarse =
-      typeof window !== 'undefined' &&
-      (window.matchMedia('(pointer: coarse)').matches ||
-        (navigator.maxTouchPoints > 0 && window.innerWidth < 1024));
-    setIsTouchDevice(coarse);
-    if (coarse && autoAccel) {
-      updateState({ throttle: true });
-    }
+    const checkViewport = () => {
+      const coarse =
+        window.matchMedia('(pointer: coarse)').matches ||
+        navigator.maxTouchPoints > 0;
+      const portrait =
+        window.matchMedia('(orientation: portrait)').matches ||
+        window.innerHeight >= window.innerWidth;
+      setIsTouchDevice(coarse);
+      setIsPortrait(portrait);
+      if (coarse && autoAccel) {
+        updateState({ throttle: true });
+      }
+    };
+    checkViewport();
+
+    const mq = window.matchMedia('(orientation: portrait)');
+    mq.addEventListener?.('change', checkViewport);
+    window.addEventListener('resize', checkViewport);
+    window.addEventListener('orientationchange', checkViewport);
+
     // Check if DeviceOrientation requires explicit permission (iOS 13+)
     const DevOrient =
       typeof window !== 'undefined'
@@ -81,6 +104,11 @@ export function TouchControls({
     if (!DevOrient || typeof DevOrient.requestPermission !== 'function') {
       setGyroReady(true);
     }
+    return () => {
+      mq.removeEventListener?.('change', checkViewport);
+      window.removeEventListener('resize', checkViewport);
+      window.removeEventListener('orientationchange', checkViewport);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -146,6 +174,8 @@ export function TouchControls({
     updateState({ throttle: nextAuto });
   }
 
+  const shouldShow = forceShow || isTouchDevice || isPortrait;
+
   return (
     <div
       style={{
@@ -153,11 +183,11 @@ export function TouchControls({
         paddingLeft: 'max(0.75rem, env(safe-area-inset-left))',
         paddingRight: 'max(0.75rem, env(safe-area-inset-right))'
       }}
-      className={`pointer-events-none fixed inset-x-0 bottom-0 z-30 flex items-end justify-between pt-2 sm:p-6 ${
-        forceShow ? 'flex' : 'flex md:hidden'
+      className={`pointer-events-none fixed inset-x-0 bottom-0 z-30 items-end justify-between pt-2 sm:p-6 ${
+        shouldShow ? 'flex' : 'hidden'
       }`}
     >
-      {/* Bottom-Left: Steering Wheel (or Gyro) + Boost, Handbrake, Camera */}
+      {/* Bottom-Left: Steering Wheel (or Gyro) + Boost, Handbrake, Camera (all >= 48px) */}
       <div className="pointer-events-auto flex select-none flex-col items-start gap-2.5 touch-none">
         <div className="flex items-center gap-2">
           <button
@@ -169,7 +199,7 @@ export function TouchControls({
             onPointerUp={() => updateState({ boost: false })}
             onPointerLeave={() => updateState({ boost: false })}
             onPointerCancel={() => updateState({ boost: false })}
-            className="flex h-11 w-11 items-center justify-center rounded-full border border-cyan-400/75 bg-gradient-to-br from-cyan-500/80 to-blue-600/85 text-white shadow-[0_0_16px_rgba(34,211,238,0.4)] active:scale-95"
+            className="flex h-12 w-12 items-center justify-center rounded-full border border-cyan-400/75 bg-gradient-to-br from-cyan-500/80 to-blue-600/85 text-white shadow-[0_0_16px_rgba(34,211,238,0.4)] active:scale-95"
             aria-label="Boost"
             title="Boost"
           >
@@ -185,7 +215,7 @@ export function TouchControls({
             onPointerUp={() => updateState({ drift: false })}
             onPointerLeave={() => updateState({ drift: false })}
             onPointerCancel={() => updateState({ drift: false })}
-            className="flex h-10 items-center justify-center rounded-xl border border-amber-400/60 bg-slate-900/85 px-2.5 text-[10px] font-black uppercase tracking-wider text-amber-300 backdrop-blur-md active:scale-95 active:bg-amber-500 active:text-slate-950"
+            className="flex h-12 min-w-[48px] items-center justify-center rounded-xl border border-amber-400/60 bg-slate-900/85 px-3 text-[10px] font-black uppercase tracking-wider text-amber-300 backdrop-blur-md active:scale-95 active:bg-amber-500 active:text-slate-950"
             aria-label="Handbrake"
           >
             H-Brake
@@ -198,10 +228,10 @@ export function TouchControls({
                 e.stopPropagation();
                 onCycleCamera();
               }}
-              className="flex h-10 w-10 items-center justify-center rounded-xl border border-slate-700 bg-slate-900/85 text-cyan-300 backdrop-blur-md active:scale-95"
+              className="flex h-12 w-12 items-center justify-center rounded-xl border border-slate-700 bg-slate-900/85 text-cyan-300 backdrop-blur-md active:scale-95"
               aria-label="Switch Camera"
             >
-              <Camera className="h-4 w-4" />
+              <Camera className="h-5 w-5" />
             </button>
           )}
         </div>
@@ -219,15 +249,36 @@ export function TouchControls({
                 </p>
               </div>
             </div>
-            {!gyroReady && (
-              <button
-                type="button"
-                onClick={handleEnableGyro}
-                className="rounded-lg bg-cyan-500 px-3 py-1 text-[10px] font-black uppercase text-slate-950"
-              >
-                Enable Gyroscope
-              </button>
-            )}
+            <div className="flex items-center gap-1.5">
+              {!gyroReady ? (
+                <button
+                  type="button"
+                  onClick={handleEnableGyro}
+                  className="min-h-[48px] rounded-xl bg-cyan-500 px-3 text-[10px] font-black uppercase text-slate-950"
+                >
+                  Enable Gyro
+                </button>
+              ) : (
+                onCalibrateGyro && (
+                  <button
+                    type="button"
+                    onClick={onCalibrateGyro}
+                    className="min-h-[48px] rounded-xl border border-cyan-400/60 bg-slate-900/85 px-3 text-[10px] font-black uppercase text-cyan-300"
+                  >
+                    Calibrate
+                  </button>
+                )
+              )}
+              {onToggleSteeringMode && (
+                <button
+                  type="button"
+                  onClick={onToggleSteeringMode}
+                  className="min-h-[48px] rounded-xl border border-slate-700 bg-slate-900/85 px-3 text-[10px] font-black uppercase text-slate-300"
+                >
+                  Use Wheel
+                </button>
+              )}
+            </div>
           </div>
         ) : (
           <div>
@@ -283,7 +334,7 @@ export function TouchControls({
         <button
           type="button"
           onClick={handleToggleAutoAccel}
-          className={`flex items-center gap-1 rounded-full border px-2.5 py-1 text-[10px] font-extrabold uppercase tracking-wider backdrop-blur-md transition ${
+          className={`flex min-h-[48px] items-center gap-1 rounded-full border px-3 py-1 text-[10px] font-extrabold uppercase tracking-wider backdrop-blur-md transition ${
             autoAccel
               ? 'border-emerald-400/60 bg-emerald-500/20 text-emerald-300'
               : 'border-slate-700 bg-slate-900/80 text-slate-400'

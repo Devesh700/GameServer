@@ -1,4 +1,5 @@
 import type { Metadata, Viewport } from 'next';
+import { PwaInstaller } from '@/components/PwaInstaller';
 import './globals.css';
 
 export const viewport: Viewport = {
@@ -50,6 +51,10 @@ export const metadata: Metadata = {
   creator: 'GameHub',
   publisher: 'GameHub',
   manifest: '/manifest.json',
+  icons: {
+    icon: '/icons/icon-192.png',
+    apple: '/icons/icon-192.png'
+  },
   appleWebApp: {
     capable: true,
     statusBarStyle: 'black-translucent',
@@ -157,6 +162,7 @@ export default function RootLayout({
           dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd) }}
         />
         {children}
+        <PwaInstaller />
       </body>
     </html>
   );

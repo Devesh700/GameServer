@@ -17,8 +17,11 @@ export class InputManager {
   private onCameraCycle?: () => void;
 
   private gyroSteer = 0;
+  private gyroZeroOffset = 0;
+  private lastRawTilt = 0;
   private gyroEnabled = false;
   private prevGamepadCam = false;
+  private kbSteerSmoothed = 0;
   private disposed = false;
 
   constructor(options: InputManagerOptions) {
@@ -36,6 +39,11 @@ export class InputManager {
   updateSettings(settings: GameSettings): void {
     this.settings = settings;
     this.gyroEnabled = settings.touchSteeringMode === 'gyro';
+  }
+
+  calibrateGyro(): void {
+    this.gyroZeroOffset = this.lastRawTilt;
+    this.gyroSteer = 0;
   }
 
   private readonly handleKeyDown = (e: KeyboardEvent): void => {
@@ -63,16 +71,20 @@ export class InputManager {
     if (!this.gyroEnabled) return;
     // Use gamma in portrait, beta in landscape
     const isPortrait =
-      typeof window !== 'undefined' && window.innerHeight >= window.innerWidth;
+      typeof window !== 'undefined' &&
+      (window.matchMedia('(orientation: portrait)').matches ||
+        window.innerHeight >= window.innerWidth);
     const rawTilt = isPortrait ? (e.gamma ?? 0) : (e.beta ?? 0);
+    this.lastRawTilt = rawTilt;
+    const adjustedTilt = rawTilt - this.gyroZeroOffset;
     const deadzoneDeg = 3;
     const maxTiltDeg = 32;
-    if (Math.abs(rawTilt) < deadzoneDeg) {
+    if (Math.abs(adjustedTilt) < deadzoneDeg) {
       this.gyroSteer = 0;
       return;
     }
-    const sign = Math.sign(rawTilt);
-    const norm = Math.min(1, (Math.abs(rawTilt) - deadzoneDeg) / (maxTiltDeg - deadzoneDeg));
+    const sign = Math.sign(adjustedTilt);
+    const norm = Math.min(1, (Math.abs(adjustedTilt) - deadzoneDeg) / (maxTiltDeg - deadzoneDeg));
     this.gyroSteer = sign * norm;
   };
 
@@ -128,7 +140,7 @@ export class InputManager {
     };
   }
 
-  sample(speedRatio: number, lateralSlipRad: number): UnifiedInput {
+  sample(dt: number, lateralSlipRad: number): UnifiedInput {
     const touch = this.touchInputRef?.current;
     const pad = this.sampleGamepad();
 
@@ -144,16 +156,26 @@ export class InputManager {
     const kbDrift =
       this.keys.has('ShiftLeft') || this.keys.has('ShiftRight');
 
-    const kbSteer = (kbRight ? 1 : 0) - (kbLeft ? 1 : 0);
+    // Analog keyboard steering ramp: 0 -> full lock in ~0.25s (4.0/s), return in ~0.20s (5.0/s)
+    const kbTarget = (kbRight ? 1 : 0) - (kbLeft ? 1 : 0);
+    const rampRate = kbTarget === 0 ? 5.0 : 4.0;
+    const step = rampRate * Math.max(0.001, dt);
+    const delta = kbTarget - this.kbSteerSmoothed;
+    if (Math.abs(delta) <= step) {
+      this.kbSteerSmoothed = kbTarget;
+    } else {
+      this.kbSteerSmoothed += Math.sign(delta) * step;
+    }
+
     const touchSteer =
       this.settings.touchSteeringMode === 'gyro' && Math.abs(this.gyroSteer) > 0.01
         ? this.gyroSteer
         : (touch?.steer ?? 0);
 
-    // Pick strongest active steering source
+    // Pick strongest active steering source (direct analog for gamepad/touch, ramped analog for keyboard)
     let rawSteer = 0;
-    if (Math.abs(kbSteer) > 0.01) {
-      rawSteer = kbSteer;
+    if (Math.abs(this.kbSteerSmoothed) > 0.005) {
+      rawSteer = this.kbSteerSmoothed;
     } else if (pad && Math.abs(pad.steer) > 0.01) {
       rawSteer = pad.steer;
     } else if (Math.abs(touchSteer) > 0.01) {
@@ -164,10 +186,9 @@ export class InputManager {
     const sens = this.settings.steeringSensitivity;
     const curvedSteer =
       Math.sign(rawSteer) *
-      Math.min(1, Math.pow(Math.abs(rawSteer), 1.35) * sens);
+      Math.min(1, Math.pow(Math.abs(rawSteer), 1.25) * sens);
 
-    // Speed-sensitive steering reduction + steering assist counter-steer
-    const highSpeedReduction = 1 - Math.min(0.45, speedRatio * 0.45);
+    // Steering assist counter-steer (speed-dependent lock reduction happens in VehiclePhysicsEngine)
     const assistStrength =
       this.settings.steeringAssist === 'high'
         ? 0.55
@@ -180,10 +201,7 @@ export class InputManager {
         ? Math.max(-0.4, Math.min(0.4, -lateralSlipRad * assistStrength))
         : 0;
 
-    const finalSteer = Math.max(
-      -1,
-      Math.min(1, curvedSteer * highSpeedReduction + counterSteer)
-    );
+    const finalSteer = Math.max(-1, Math.min(1, curvedSteer + counterSteer));
 
     const throttle = Boolean(kbThrottle || pad?.throttle || touch?.throttle);
     const brake = Boolean(kbBrake || pad?.brake || touch?.brake);

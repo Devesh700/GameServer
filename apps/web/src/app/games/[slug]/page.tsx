@@ -19,7 +19,9 @@ import {
   Camera,
   SlidersHorizontal,
   Volume2,
-  VolumeX
+  VolumeX,
+  Maximize2,
+  Minimize2
 } from 'lucide-react';
 import {
   GAME_CATALOG,
@@ -93,6 +95,14 @@ interface HudSnapshot {
   chaseScore?: ChaseScoreBreakdown;
   radarBlips?: RadarBlip[];
   playerAngle?: number;
+  debugStats?: {
+    fps: number;
+    frameMs: number;
+    drawCalls: number;
+    activePolice: number;
+    physicsBodies: number;
+    quality: string;
+  };
 }
 
 function formatOrdinal(n: number): string {
@@ -174,7 +184,10 @@ function GameRoomContent() {
   const [cameraLabel, setCameraLabel] = useState<string>('Chase');
   const [showSettings, setShowSettings] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [iosFullscreenHint, setIosFullscreenHint] = useState(false);
   const [weather, setWeather] = useState<WeatherMode>(initialWeather);
+  const [showDebug, setShowDebug] = useState(false);
   const [showChaseTutorial, setShowChaseTutorial] = useState<boolean>(() => {
     if (typeof window === 'undefined' || !isPoliceChase) return false;
     return window.localStorage.getItem('gamehub_chase_tutorial_seen') !== '1';
@@ -188,10 +201,12 @@ function GameRoomContent() {
   );
 
   const roomRef = useRef<Room | null>(null);
+  const pageRootRef = useRef<HTMLDivElement | null>(null);
   const cameraCycleRef = useRef<(() => string | void) | null>(null);
   const muteSetRef = useRef<((muted: boolean) => void) | null>(null);
   const weatherSetRef = useRef<((w: WeatherMode) => void) | null>(null);
   const restartPursuitRef = useRef<(() => void) | null>(null);
+  const calibrateGyroRef = useRef<(() => void) | null>(null);
   const settingsUpdateRef = useRef<
     ((patch: Partial<GameSettings>) => GameSettings) | null
   >(null);
@@ -321,6 +336,77 @@ function GameRoomContent() {
     };
   }, [game, slug, mode, roomCode, mapId, raceMode, isOfflineFreeRoam, retryToken]);
 
+  const toggleFullscreen = useCallback(async () => {
+    const doc = document as Document & {
+      webkitFullscreenElement?: Element | null;
+      webkitExitFullscreen?: () => Promise<void>;
+    };
+    const active = Boolean(doc.fullscreenElement || doc.webkitFullscreenElement);
+
+    if (active) {
+      try {
+        if (doc.exitFullscreen) await doc.exitFullscreen();
+        else if (doc.webkitExitFullscreen) await doc.webkitExitFullscreen();
+      } catch {
+        // Ignore exit errors
+      }
+      return;
+    }
+
+    const el = (pageRootRef.current ?? document.documentElement) as HTMLElement & {
+      webkitRequestFullscreen?: () => Promise<void>;
+    };
+    const req = el.requestFullscreen ?? el.webkitRequestFullscreen;
+    if (!req) {
+      setIosFullscreenHint(true);
+      setTimeout(() => setIosFullscreenHint(false), 5000);
+      return;
+    }
+    try {
+      await req.call(el);
+      const orient = screen.orientation as ScreenOrientation & {
+        lock?: (o: string) => Promise<void>;
+      };
+      if (
+        orient &&
+        typeof orient.lock === 'function' &&
+        window.matchMedia('(pointer: coarse)').matches
+      ) {
+        orient.lock('portrait').catch(() => {});
+      }
+    } catch {
+      setIosFullscreenHint(true);
+      setTimeout(() => setIosFullscreenHint(false), 5000);
+    }
+  }, []);
+
+  useEffect(() => {
+    const onFsChange = () => {
+      const doc = document as Document & { webkitFullscreenElement?: Element | null };
+      setIsFullscreen(Boolean(doc.fullscreenElement || doc.webkitFullscreenElement));
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.code === 'F3' || e.code === 'Backquote') && !e.repeat) {
+        e.preventDefault();
+        setShowDebug((v) => !v);
+      } else if (e.code === 'KeyF' && !e.repeat) {
+        const tag = (e.target as HTMLElement | null)?.tagName;
+        if (tag !== 'INPUT' && tag !== 'TEXTAREA') {
+          e.preventDefault();
+          void toggleFullscreen();
+        }
+      }
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    document.addEventListener('webkitfullscreenchange', onFsChange);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFsChange);
+      document.removeEventListener('webkitfullscreenchange', onFsChange);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [toggleFullscreen]);
+
   const handleCanvasMount = useCallback(
     (container: HTMLDivElement) => {
       const room = roomRef.current;
@@ -371,10 +457,14 @@ function GameRoomContent() {
           updateSettings?: (patch: Partial<GameSettings>) => GameSettings;
           setMuted?: (muted: boolean) => void;
           restartPursuit?: () => void;
+          calibrateGyro?: () => void;
         }) => {
           cameraCycleRef.current = () => ctrl.cycleCamera();
           if (ctrl.restartPursuit) {
             restartPursuitRef.current = ctrl.restartPursuit;
+          }
+          if (ctrl.calibrateGyro) {
+            calibrateGyroRef.current = ctrl.calibrateGyro;
           }
           if (ctrl.setWeather) {
             weatherSetRef.current = ctrl.setWeather;
@@ -501,9 +591,19 @@ function GameRoomContent() {
   }
 
   return (
-    <div className="flex h-screen flex-col bg-[#070b14] text-white">
+    <div
+      ref={pageRootRef}
+      className="flex h-dvh flex-col bg-[#070b14] text-white"
+    >
       {/* Top Room Bar */}
-      <header className="flex h-12 shrink-0 items-center justify-between border-b border-slate-800 bg-slate-950/90 px-2.5 sm:h-14 sm:px-4">
+      <header
+        style={{
+          paddingTop: 'env(safe-area-inset-top)',
+          paddingLeft: 'max(0.625rem, env(safe-area-inset-left))',
+          paddingRight: 'max(0.625rem, env(safe-area-inset-right))'
+        }}
+        className="flex min-h-12 shrink-0 items-center justify-between border-b border-slate-800 bg-slate-950/90 sm:min-h-14 sm:px-4"
+      >
         <div className="flex items-center gap-2 sm:gap-3">
           <Link
             href="/"
@@ -550,6 +650,19 @@ function GameRoomContent() {
               >
                 <Camera className="h-3.5 w-3.5" />
                 <span>{cameraLabel}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void toggleFullscreen()}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] font-bold text-slate-300 transition hover:bg-slate-800 sm:py-1.5"
+                title="Fullscreen (F)"
+                aria-label="Toggle Fullscreen"
+              >
+                {isFullscreen ? (
+                  <Minimize2 className="h-3.5 w-3.5 text-cyan-300" />
+                ) : (
+                  <Maximize2 className="h-3.5 w-3.5" />
+                )}
               </button>
               {slug === 'car-race' && (
                 <>
@@ -703,6 +816,17 @@ function GameRoomContent() {
                     {hud.radioChatter}
                   </p>
                 </div>
+              </div>
+            )}
+
+            {/* Hidden Debug Overlay (F3 / Backtick) */}
+            {slug === 'car-race' && showDebug && hud.debugStats && (
+              <div className="pointer-events-none absolute left-3 top-28 z-30 rounded-lg border border-emerald-500/40 bg-slate-950/85 px-3 py-2 font-mono text-[10px] text-emerald-300 shadow-lg backdrop-blur-md">
+                <div>FPS: {hud.debugStats.fps} ({hud.debugStats.frameMs} ms)</div>
+                <div>Draw Calls: {hud.debugStats.drawCalls}</div>
+                <div>Active Police: {hud.debugStats.activePolice} / 10</div>
+                <div>Physics Bodies: {hud.debugStats.physicsBodies}</div>
+                <div>Quality: {hud.debugStats.quality.toUpperCase()}</div>
               </div>
             )}
 
@@ -1055,6 +1179,22 @@ function GameRoomContent() {
                       )}
                     </div>
                   </div>
+
+                  <button
+                    type="button"
+                    onClick={() => void toggleFullscreen()}
+                    className="w-full rounded-lg border border-slate-800 bg-slate-900/70 px-2.5 py-1.5 text-left text-[11px] font-semibold text-slate-300 hover:bg-slate-800"
+                  >
+                    {isFullscreen ? 'Exit Fullscreen (F)' : 'Enter Fullscreen (F)'}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setShowDebug((v) => !v)}
+                    className="w-full rounded-lg border border-slate-800 bg-slate-900/70 px-2.5 py-1.5 text-left text-[11px] font-semibold text-slate-300 hover:bg-slate-800"
+                  >
+                    Debug Overlay (` / F3): {showDebug ? 'ON' : 'OFF'}
+                  </button>
                 </div>
               </div>
             )}
@@ -1401,10 +1541,24 @@ function GameRoomContent() {
           </div>
         )}
 
+        {iosFullscreenHint && (
+          <div className="pointer-events-none absolute inset-x-4 top-16 z-40 mx-auto max-w-sm rounded-xl border border-cyan-500/40 bg-slate-950/95 px-4 py-2.5 text-center text-xs text-slate-200 shadow-2xl backdrop-blur-md">
+            For fullscreen on iPhone/iPad: tap <strong>Share</strong> and select{' '}
+            <strong>Add to Home Screen</strong>.
+          </div>
+        )}
+
         <TouchControls
           inputRef={touchInputRef}
           steeringMode={gameSettings.touchSteeringMode}
           onCycleCamera={handleCycleCamera}
+          onToggleSteeringMode={() =>
+            handleUpdateSettings({
+              touchSteeringMode:
+                gameSettings.touchSteeringMode === 'wheel' ? 'gyro' : 'wheel'
+            })
+          }
+          onCalibrateGyro={() => calibrateGyroRef.current?.()}
         />
       </div>
     </div>

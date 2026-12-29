@@ -12,6 +12,7 @@ export type PoliceRole =
 
 export interface PoliceUnit {
   id: string;
+  active: boolean;
   role: PoliceRole;
   x: number;
   y: number;
@@ -21,6 +22,7 @@ export interface PoliceUnit {
   speed: number;
   health: number;
   isWrecked: boolean;
+  wreckTimer: number;
   mesh: CarMesh3D;
 }
 
@@ -44,6 +46,11 @@ export interface PoliceUpdateResult {
   policeDamagedDelta: number;
 }
 
+export const MAX_POLICE_UNITS = 10;
+const SPAWN_COOLDOWN_SEC = 1.5;
+
+const POLICE_COUNT_BY_STAR: readonly number[] = [0, 2, 3, 5, 7, 10];
+
 function normalizeAngle(a: number): number {
   let r = a;
   while (r > Math.PI) r -= Math.PI * 2;
@@ -51,25 +58,24 @@ function normalizeAngle(a: number): number {
   return r;
 }
 
-function getTargetPoliceCount(stars: number): number {
-  if (stars <= 0) return 0;
-  if (stars === 1) return 2;
-  if (stars === 2) return 3;
-  if (stars === 3) return 5;
-  if (stars === 4) return 7;
-  return 9;
+export function getTargetPoliceCount(stars: number, qualityCap = MAX_POLICE_UNITS): number {
+  const clampedStars = Math.max(0, Math.min(5, Math.floor(stars)));
+  const raw = POLICE_COUNT_BY_STAR[clampedStars] ?? 0;
+  return Math.min(MAX_POLICE_UNITS, qualityCap, raw);
 }
 
 export class PoliceAIManager {
+  // Pre-allocated fixed-cap pool of police units (never exceeds MAX_POLICE_UNITS = 10)
   readonly units: PoliceUnit[] = [];
   readonly spikeStrips: SpikeStrip[] = [];
   private readonly scene: THREE.Scene;
   private readonly track: TrackConfig;
 
-  private nextUnitId = 1;
   private nextSpikeId = 1;
   private prevStars = 0;
+  private qualityCap = MAX_POLICE_UNITS;
 
+  private spawnCooldown = 0;
   private evadeTimer = 0;
   private bustTimer = 0;
   private isBusted = false;
@@ -90,37 +96,89 @@ export class PoliceAIManager {
     this.track = track;
   }
 
+  setQualityCap(cap: number): void {
+    this.qualityCap = Math.max(1, Math.min(MAX_POLICE_UNITS, cap));
+  }
+
+  getActiveCount(): number {
+    let count = 0;
+    for (let i = 0; i < this.units.length; i++) {
+      if (this.units[i].active) count++;
+    }
+    return count;
+  }
+
+  getActiveNonWreckedCount(): number {
+    let count = 0;
+    for (let i = 0; i < this.units.length; i++) {
+      if (this.units[i].active && !this.units[i].isWrecked) count++;
+    }
+    return count;
+  }
+
   private setChatter(msg: string): void {
     this.radioChatter = msg;
     this.radioTimer = 4.2;
   }
 
-  private spawnPoliceUnit(
+  private acquirePoolUnit(
     role: PoliceRole,
     x: number,
     y: number,
     angle: number,
-    speed = 240
-  ): void {
-    const id = `police-${this.nextUnitId++}`;
-    const mesh = createCarMesh3D(`Unit ${this.nextUnitId - 1}`, '#0f172a', false, 'police');
-    mesh.root.position.set(x, 0, y);
-    mesh.root.rotation.y = -angle;
-    this.scene.add(mesh.root);
+    speed: number
+  ): PoliceUnit | null {
+    // 1. Try to reuse an inactive pooled unit first
+    let unit: PoliceUnit | undefined;
+    for (let i = 0; i < this.units.length; i++) {
+      if (!this.units[i].active) {
+        unit = this.units[i];
+        break;
+      }
+    }
 
-    this.units.push({
-      id,
-      role,
-      x,
-      y,
-      vx: Math.cos(angle) * speed,
-      vy: Math.sin(angle) * speed,
-      angle,
-      speed,
-      health: 100,
-      isWrecked: false,
-      mesh
-    });
+    // 2. Otherwise allocate only up to hard cap MAX_POLICE_UNITS (10)
+    if (!unit) {
+      if (this.units.length >= MAX_POLICE_UNITS) {
+        return null;
+      }
+      const idx = this.units.length + 1;
+      const mesh = createCarMesh3D(`Unit ${idx}`, '#0f172a', false, 'police');
+      this.scene.add(mesh.root);
+      unit = {
+        id: `police-${idx}`,
+        active: false,
+        role,
+        x,
+        y,
+        vx: 0,
+        vy: 0,
+        angle,
+        speed,
+        health: 100,
+        isWrecked: false,
+        wreckTimer: 0,
+        mesh
+      };
+      this.units.push(unit);
+    }
+
+    unit.active = true;
+    unit.role = role;
+    unit.x = x;
+    unit.y = y;
+    unit.angle = angle;
+    unit.speed = speed;
+    unit.vx = Math.cos(angle) * speed;
+    unit.vy = Math.sin(angle) * speed;
+    unit.health = 100;
+    unit.isWrecked = false;
+    unit.wreckTimer = 0;
+    unit.mesh.applyDamage(1);
+    unit.mesh.root.position.set(x, 0, y);
+    unit.mesh.root.rotation.y = -angle;
+    unit.mesh.root.visible = true;
+    return unit;
   }
 
   private spawnAheadSpot(
@@ -140,12 +198,18 @@ export class PoliceAIManager {
   }
 
   private deployRoadblock(player: { x: number; y: number; angle: number }): void {
+    const activeNow = this.getActiveCount();
+    if (activeNow >= Math.min(MAX_POLICE_UNITS, this.qualityCap)) return;
+
     const spot = this.spawnAheadSpot(player, 340, 0);
     const perpAngle = normalizeAngle(player.angle + Math.PI / 2);
     const rx = -Math.sin(player.angle);
     const ry = Math.cos(player.angle);
-    this.spawnPoliceUnit('roadblock', spot.x - rx * 28, spot.y - ry * 28, perpAngle, 0);
-    this.spawnPoliceUnit('roadblock', spot.x + rx * 28, spot.y + ry * 28, perpAngle, 0);
+
+    this.acquirePoolUnit('roadblock', spot.x - rx * 28, spot.y - ry * 28, perpAngle, 0);
+    if (this.getActiveCount() < Math.min(MAX_POLICE_UNITS, this.qualityCap)) {
+      this.acquirePoolUnit('roadblock', spot.x + rx * 28, spot.y + ry * 28, perpAngle, 0);
+    }
     this.setChatter('DISPATCH: Roadblock deployed ahead of suspect!');
   }
 
@@ -189,16 +253,7 @@ export class PoliceAIManager {
   private ensureHelicopter(active: boolean, player: { x: number; y: number }, dt: number): void {
     if (!active) {
       if (this.heliGroup) {
-        this.scene.remove(this.heliGroup);
-        this.heliGroup.traverse((o) => {
-          if (o instanceof THREE.Mesh) {
-            o.geometry.dispose();
-            if (Array.isArray(o.material)) o.material.forEach((m) => m.dispose());
-            else o.material.dispose();
-          }
-        });
-        this.heliGroup = null;
-        this.heliRotor = null;
+        this.heliGroup.visible = false;
       }
       return;
     }
@@ -227,7 +282,6 @@ export class PoliceAIManager {
       );
       rotor.position.set(0, 6.2, 0);
 
-      // Spotlight cone pointing down
       const cone = new THREE.Mesh(
         new THREE.ConeGeometry(42, 115, 20, 1, true),
         new THREE.MeshBasicMaterial({
@@ -248,6 +302,13 @@ export class PoliceAIManager {
       this.scene.add(g);
       this.heliGroup = g;
       this.heliRotor = rotor;
+      this.setChatter('DISPATCH: Air Support Chopper-1 tracking suspect!');
+    }
+
+    if (!this.heliGroup.visible) {
+      this.heliGroup.visible = true;
+      this.heliX = player.x;
+      this.heliZ = player.y;
       this.setChatter('DISPATCH: Air Support Chopper-1 tracking suspect!');
     }
 
@@ -291,22 +352,43 @@ export class PoliceAIManager {
     }
     this.prevStars = stars;
 
-    const targetCount = getTargetPoliceCount(stars);
+    const targetCount = getTargetPoliceCount(stars, this.qualityCap);
+    this.spawnCooldown = Math.max(0, this.spawnCooldown - dt);
     this.roadblockCooldown = Math.max(0, this.roadblockCooldown - dt);
     this.spikeCooldown = Math.max(0, this.spikeCooldown - dt);
 
-    // Spawn missing police units behind player
-    const roles: PoliceRole[] = [
-      'pursue',
-      'flank_left',
-      'flank_right',
-      'box_front',
-      'ram'
-    ];
-    while (this.units.filter((u) => !u.isWrecked).length < targetCount) {
-      const idx = this.units.length;
+    // Recycle wrecked units after 8 seconds back into the pool
+    for (let i = 0; i < this.units.length; i++) {
+      const u = this.units[i];
+      if (u.active && u.isWrecked) {
+        u.wreckTimer -= dt;
+        if (u.wreckTimer <= 0) {
+          u.active = false;
+          u.mesh.root.visible = false;
+        }
+      }
+    }
+
+    // Rate-limited queued spawning: at most ONE unit per SPAWN_COOLDOWN_SEC (1.5s), never exceeding targetCount or MAX_POLICE_UNITS (10)
+    const activeAlive = this.getActiveNonWreckedCount();
+    const activeTotal = this.getActiveCount();
+    if (
+      stars > 0 &&
+      activeAlive < targetCount &&
+      activeTotal < MAX_POLICE_UNITS &&
+      this.spawnCooldown <= 0
+    ) {
+      this.spawnCooldown = SPAWN_COOLDOWN_SEC;
+      const roles: PoliceRole[] = [
+        'pursue',
+        'flank_left',
+        'flank_right',
+        'box_front',
+        'ram'
+      ];
+      const idx = activeTotal;
       const role = roles[idx % roles.length];
-      const backDist = 170 + (idx % 3) * 75;
+      const backDist = 175 + (idx % 3) * 65;
       const lat = ((idx % 3) - 1) * 32;
       const fx = Math.cos(player.angle);
       const fy = Math.sin(player.angle);
@@ -314,17 +396,23 @@ export class PoliceAIManager {
       const ry = fx;
       const sx = Math.max(40, Math.min(this.track.worldWidth - 40, player.x - fx * backDist + rx * lat));
       const sy = Math.max(40, Math.min(this.track.worldHeight - 40, player.y - fy * backDist + ry * lat));
-      this.spawnPoliceUnit(role, sx, sy, player.angle, Math.max(180, Math.abs(player.speed) * 0.9));
+      this.acquirePoolUnit(
+        role,
+        sx,
+        sy,
+        player.angle,
+        Math.max(180, Math.abs(player.speed) * 0.9)
+      );
     }
 
-    // Remove excess units if stars dropped to 0
-    if (stars === 0 && this.units.length > 0) {
-      this.clearAll();
+    // Hide all units if stars dropped to 0
+    if (stars === 0 && activeTotal > 0) {
+      this.deactivateAll();
     }
 
-    // Roadblocks & Spike strips at 3+ stars
+    // Roadblocks & Spike strips at 3+ stars (respecting hard cap)
     if (stars >= 3 && player.kmh > 60) {
-      if (this.roadblockCooldown <= 0 && this.units.length < targetCount + 2) {
+      if (this.roadblockCooldown <= 0 && this.getActiveCount() < Math.min(targetCount, MAX_POLICE_UNITS)) {
         this.roadblockCooldown = 22;
         this.deployRoadblock(player);
       }
@@ -362,7 +450,7 @@ export class PoliceAIManager {
       }
     }
 
-    // Update each police unit
+    // Update each active police unit
     let closestDist = Number.POSITIVE_INFINITY;
     let closeUnitsCount = 0;
     let policeDamagedDelta = 0;
@@ -372,8 +460,10 @@ export class PoliceAIManager {
     const prx = -pfy;
     const pry = pfx;
 
-    for (let i = this.units.length - 1; i >= 0; i--) {
+    for (let i = 0; i < this.units.length; i++) {
       const u = this.units[i];
+      if (!u.active) continue;
+
       if (u.isWrecked) {
         u.speed *= Math.exp(-3.5 * dt);
         u.vx *= Math.exp(-3.5 * dt);
@@ -423,7 +513,6 @@ export class PoliceAIManager {
         u.y = Math.max(24, Math.min(this.track.worldHeight - 24, u.y + u.vy * dt));
       }
 
-      // Flashing police lightbar
       if (u.mesh.lightbarRed && u.mesh.lightbarBlue) {
         const flash = Math.floor(elapsedTime * 10) % 2 === 0;
         u.mesh.lightbarRed.emissiveIntensity = flash ? 3.8 : 0.15;
@@ -439,7 +528,6 @@ export class PoliceAIManager {
       if (dToPlayer < closestDist) closestDist = dToPlayer;
       if (dToPlayer < 82) closeUnitsCount += 1;
 
-      // Police-to-player collision check
       if (dToPlayer < 38) {
         const nx = (player.x - u.x) / Math.max(0.01, dToPlayer);
         const ny = (player.y - u.y) / Math.max(0.01, dToPlayer);
@@ -454,6 +542,7 @@ export class PoliceAIManager {
           onSparks?.((player.x + u.x) * 0.5, (player.y + u.y) * 0.5);
           if (u.health <= 0) {
             u.isWrecked = true;
+            u.wreckTimer = 8.0;
             this.setChatter('DISPATCH: Unit disabled!');
           }
         }
@@ -475,7 +564,7 @@ export class PoliceAIManager {
           this.evadeTimer = 0;
           this.bustTimer = 0;
           this.setChatter('Suspect evaded pursuit!');
-          this.clearAll();
+          this.deactivateAll();
         }
       } else {
         this.evadeTimer = Math.max(0, this.evadeTimer - dt * 1.5);
@@ -503,21 +592,21 @@ export class PoliceAIManager {
   }
 
   resetPursuit(): void {
-    this.clearAll();
+    this.deactivateAll();
     this.evadeTimer = 0;
     this.bustTimer = 0;
     this.isBusted = false;
     this.prevStars = 0;
+    this.spawnCooldown = 0;
     this.radioChatter = null;
     this.radioTimer = 0;
   }
 
-  clearAll(): void {
-    for (const u of this.units) {
-      this.scene.remove(u.mesh.root);
-      u.mesh.dispose();
+  deactivateAll(): void {
+    for (let i = 0; i < this.units.length; i++) {
+      this.units[i].active = false;
+      this.units[i].mesh.root.visible = false;
     }
-    this.units.length = 0;
 
     for (const st of this.spikeStrips) {
       this.scene.remove(st.mesh);
@@ -530,6 +619,19 @@ export class PoliceAIManager {
       });
     }
     this.spikeStrips.length = 0;
+
+    if (this.heliGroup) {
+      this.heliGroup.visible = false;
+    }
+  }
+
+  clearAll(): void {
+    this.deactivateAll();
+    for (const u of this.units) {
+      this.scene.remove(u.mesh.root);
+      u.mesh.dispose();
+    }
+    this.units.length = 0;
 
     if (this.heliGroup) {
       this.scene.remove(this.heliGroup);

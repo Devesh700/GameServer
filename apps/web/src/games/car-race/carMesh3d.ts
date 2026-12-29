@@ -23,6 +23,113 @@ let cachedShadowTex: THREE.CanvasTexture | null = null;
 let cachedConeTex: THREE.CanvasTexture | null = null;
 let cachedTaillightEmissive: THREE.CanvasTexture | null = null;
 let cachedHeadlightEmissive: THREE.CanvasTexture | null = null;
+let cachedArchGeo: THREE.ExtrudeGeometry | null = null;
+
+// Shared static materials (never cloned per car)
+let sharedMats: {
+  cabin: THREE.MeshPhysicalMaterial;
+  trim: THREE.MeshStandardMaterial;
+  stripe: THREE.MeshPhysicalMaterial;
+  wheel: THREE.MeshStandardMaterial;
+  rim: THREE.MeshStandardMaterial;
+  disc: THREE.MeshStandardMaterial;
+  caliper: THREE.MeshStandardMaterial;
+  exhaust: THREE.MeshStandardMaterial;
+  shadow: THREE.MeshBasicMaterial;
+  cone: THREE.MeshBasicMaterial;
+} | null = null;
+
+const sharedBodyMats = new Map<string, THREE.MeshPhysicalMaterial>();
+const sharedGeos = new Map<string, THREE.BufferGeometry>();
+
+function getSharedGeo(key: string, factory: () => THREE.BufferGeometry): THREE.BufferGeometry {
+  let g = sharedGeos.get(key);
+  if (!g) {
+    g = factory();
+    sharedGeos.set(key, g);
+  }
+  return g;
+}
+
+function getSharedBodyMat(colorHex: number): THREE.MeshPhysicalMaterial {
+  const key = colorHex.toString(16);
+  let m = sharedBodyMats.get(key);
+  if (!m) {
+    m = new THREE.MeshPhysicalMaterial({
+      color: colorHex,
+      metalness: 0.82,
+      roughness: 0.18,
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.06,
+      envMapIntensity: 1.35
+    });
+    sharedBodyMats.set(key, m);
+  }
+  return m;
+}
+
+function getSharedMaterials() {
+  if (sharedMats) return sharedMats;
+  sharedMats = {
+    cabin: new THREE.MeshPhysicalMaterial({
+      color: 0x0a0e14,
+      metalness: 0.92,
+      roughness: 0.08,
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.04,
+      envMapIntensity: 1.4
+    }),
+    trim: new THREE.MeshStandardMaterial({
+      color: 0x16191e,
+      metalness: 0.45,
+      roughness: 0.48
+    }),
+    stripe: new THREE.MeshPhysicalMaterial({
+      color: 0xe2e8f0,
+      metalness: 0.35,
+      roughness: 0.25,
+      clearcoat: 0.8
+    }),
+    wheel: new THREE.MeshStandardMaterial({
+      color: 0x141517,
+      roughness: 0.92,
+      metalness: 0.04
+    }),
+    rim: new THREE.MeshStandardMaterial({
+      color: 0xcbd5e1,
+      metalness: 0.92,
+      roughness: 0.14,
+      envMapIntensity: 1.35
+    }),
+    disc: new THREE.MeshStandardMaterial({
+      color: 0x94a3b8,
+      metalness: 0.85,
+      roughness: 0.32
+    }),
+    caliper: new THREE.MeshStandardMaterial({
+      color: 0xdc2626,
+      metalness: 0.5,
+      roughness: 0.35
+    }),
+    exhaust: new THREE.MeshStandardMaterial({
+      color: 0x94a3b8,
+      metalness: 0.9,
+      roughness: 0.2
+    }),
+    shadow: new THREE.MeshBasicMaterial({
+      map: getShadowTexture(),
+      transparent: true,
+      depthWrite: false
+    }),
+    cone: new THREE.MeshBasicMaterial({
+      map: getHeadlightConeTexture(),
+      transparent: true,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false
+    })
+  };
+  return sharedMats;
+}
 
 function getShadowTexture(): THREE.CanvasTexture {
   if (cachedShadowTex) return cachedShadowTex;
@@ -103,6 +210,7 @@ function getHeadlightEmissiveMap(): THREE.CanvasTexture {
 }
 
 function createRoundedWheelArchGeometry(): THREE.ExtrudeGeometry {
+  if (cachedArchGeo) return cachedArchGeo;
   const shape = new THREE.Shape();
   // Outer curved fender profile
   shape.moveTo(-6.2, 0);
@@ -120,6 +228,7 @@ function createRoundedWheelArchGeometry(): THREE.ExtrudeGeometry {
     curveSegments: 14
   });
   geo.center();
+  cachedArchGeo = geo;
   return geo;
 }
 
@@ -188,65 +297,18 @@ export function createCarMesh3D(
   const cabinHeight = isSuv ? 6.2 : isSedan || isPolice ? 5.4 : 4.8;
   const cabinLength = isSuv ? 22 : isSedan || isPolice ? 19 : 16;
 
-  // PBR Clearcoat automotive paint
-  const bodyMat = new THREE.MeshPhysicalMaterial({
-    color: bodyColor,
-    metalness: 0.82,
-    roughness: 0.18,
-    clearcoat: 1.0,
-    clearcoatRoughness: 0.06,
-    envMapIntensity: 1.35
-  });
+  const mats = getSharedMaterials();
+  const bodyMat = getSharedBodyMat(bodyColor);
+  const cabinMat = mats.cabin;
+  const trimMat = mats.trim;
+  const stripeMat = mats.stripe;
+  const wheelMat = mats.wheel;
+  const rimMat = mats.rim;
+  const caliperMat = mats.caliper;
+  const exhaustMat = mats.exhaust;
+  const discMat = mats.disc;
 
-  // Dark smoked glass cabin
-  const cabinMat = new THREE.MeshPhysicalMaterial({
-    color: 0x0a0e14,
-    metalness: 0.92,
-    roughness: 0.08,
-    clearcoat: 1.0,
-    clearcoatRoughness: 0.04,
-    envMapIntensity: 1.4
-  });
-
-  const trimMat = new THREE.MeshStandardMaterial({
-    color: 0x16191e,
-    metalness: 0.45,
-    roughness: 0.48
-  });
-
-  const stripeMat = new THREE.MeshPhysicalMaterial({
-    color: 0xe2e8f0,
-    metalness: 0.35,
-    roughness: 0.25,
-    clearcoat: 0.8
-  });
-
-  const wheelMat = new THREE.MeshStandardMaterial({
-    color: 0x141517,
-    roughness: 0.92,
-    metalness: 0.04
-  });
-
-  const rimMat = new THREE.MeshStandardMaterial({
-    color: 0xcbd5e1,
-    metalness: 0.92,
-    roughness: 0.14,
-    envMapIntensity: 1.35
-  });
-
-  const caliperMat = new THREE.MeshStandardMaterial({
-    color: 0xdc2626,
-    metalness: 0.5,
-    roughness: 0.35
-  });
-
-  const exhaustMat = new THREE.MeshStandardMaterial({
-    color: 0x94a3b8,
-    metalness: 0.9,
-    roughness: 0.2
-  });
-
-  // Emissive maps for LED headlights & taillights
+  // Per-car emissive materials (for independent brake/light/flame modulation)
   const headlightMat = new THREE.MeshStandardMaterial({
     color: 0xffffff,
     emissive: 0xe0f2fe,
@@ -273,12 +335,8 @@ export function createCarMesh3D(
 
   // Soft Ground Contact Shadow
   const shadowMesh = new THREE.Mesh(
-    new THREE.PlaneGeometry(50, 30),
-    new THREE.MeshBasicMaterial({
-      map: getShadowTexture(),
-      transparent: true,
-      depthWrite: false
-    })
+    getSharedGeo('shadowPlane', () => new THREE.PlaneGeometry(50, 30)),
+    mats.shadow
   );
   shadowMesh.rotation.x = -Math.PI / 2;
   shadowMesh.position.set(0, 0.12, 0);
@@ -286,13 +344,8 @@ export function createCarMesh3D(
 
   // Volumetric distance-attenuated Headlight Beam Cone
   const coneMesh = new THREE.Mesh(
-    new THREE.PlaneGeometry(115, 42),
-    new THREE.MeshBasicMaterial({
-      map: getHeadlightConeTexture(),
-      transparent: true,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false
-    })
+    getSharedGeo('conePlane', () => new THREE.PlaneGeometry(115, 42)),
+    mats.cone
   );
   coneMesh.rotation.x = -Math.PI / 2;
   coneMesh.position.set(76, 0.16, 0);
@@ -489,18 +542,14 @@ export function createCarMesh3D(
     exhaustFlames.push(flame);
   }
 
-  // 4 Spinning Wheels with Multi-Spoke Alloy Rims, Ventilated Brake Discs & Calipers
+  // 4 Spinning Wheels with Multi-Spoke Alloy Rims, Ventilated Brake Discs & Calipers (shared geometries)
   const wheels: THREE.Mesh[] = [];
-  const wheelGeo = new THREE.CylinderGeometry(wheelRadius, wheelRadius, 3.4, 18);
-  const rimGeo = new THREE.CylinderGeometry(wheelRadius * 0.6, wheelRadius * 0.6, 3.55, 12);
-  const discGeo = new THREE.CylinderGeometry(wheelRadius * 0.48, wheelRadius * 0.48, 0.7, 14);
-  const discMat = new THREE.MeshStandardMaterial({
-    color: 0x94a3b8,
-    metalness: 0.85,
-    roughness: 0.32
-  });
-  const spokeGeo = new THREE.BoxGeometry(wheelRadius * 1.1, 3.65, 0.55);
-  const caliperGeo = new THREE.BoxGeometry(2.0, 2.2, 1.2);
+  const wKey = String(wheelRadius);
+  const wheelGeo = getSharedGeo(`wheel-${wKey}`, () => new THREE.CylinderGeometry(wheelRadius, wheelRadius, 3.4, 18));
+  const rimGeo = getSharedGeo(`rim-${wKey}`, () => new THREE.CylinderGeometry(wheelRadius * 0.6, wheelRadius * 0.6, 3.55, 12));
+  const discGeo = getSharedGeo(`disc-${wKey}`, () => new THREE.CylinderGeometry(wheelRadius * 0.48, wheelRadius * 0.48, 0.7, 14));
+  const spokeGeo = getSharedGeo(`spoke-${wKey}`, () => new THREE.BoxGeometry(wheelRadius * 1.1, 3.65, 0.55));
+  const caliperGeo = getSharedGeo('caliper', () => new THREE.BoxGeometry(2.0, 2.2, 1.2));
 
   const makeWheel = () => {
     const w = new THREE.Mesh(wheelGeo, wheelMat);
@@ -558,7 +607,7 @@ export function createCarMesh3D(
     rearRightMount
   ];
 
-  // Damage deformation helper (visible dents, scuffed clearcoat, dimmed lights)
+  // Damage deformation helper (visible dents & dimmed headlights; shared bodyMat stays intact)
   const baseHoodY = hood.position.y;
   const baseHoodRot = hood.rotation.z;
   const baseSplitterY = splitter.position.y;
@@ -568,8 +617,6 @@ export function createCarMesh3D(
     hood.rotation.z = baseHoodRot + dmg * 0.16;
     splitter.position.y = baseSplitterY - dmg * 0.7;
     splitter.rotation.y = dmg * 0.08;
-    bodyMat.clearcoat = 1.0 - dmg * 0.75;
-    bodyMat.roughness = 0.18 + dmg * 0.55;
     headlightMat.emissiveIntensity = health01 <= 0.05 ? 0.1 : 2.2 - dmg * 1.4;
   };
 
@@ -589,16 +636,11 @@ export function createCarMesh3D(
   const dispose = () => {
     spriteTex.dispose();
     spriteMat.dispose();
-    root.traverse((obj) => {
-      if (obj instanceof THREE.Mesh) {
-        obj.geometry.dispose();
-        if (Array.isArray(obj.material)) {
-          obj.material.forEach((m) => m.dispose());
-        } else {
-          obj.material.dispose();
-        }
-      }
-    });
+    headlightMat.dispose();
+    taillightMat.dispose();
+    flameMat.dispose();
+    lightbarRed?.dispose();
+    lightbarBlue?.dispose();
   };
 
   return {

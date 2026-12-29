@@ -108,6 +108,7 @@ export class VehiclePhysicsEngine {
   private vy = 0;
   private angle = 0;
   private steerSmoothed = 0;
+  private currentWheelSteerRad = 0;
   private wheelSpinAngle = 0;
   private boostFuel = 100;
   private isDrifting = false;
@@ -263,7 +264,7 @@ export class VehiclePhysicsEngine {
       vy: this.vy,
       angle: this.angle,
       speed: forwardSpeed,
-      steerAngle: this.steerSmoothed * this.cfg.maxSteerAngleRad * 2.4,
+      steerAngle: this.currentWheelSteerRad,
       wheelSpinAngle: this.wheelSpinAngle,
       suspensionCompressions: [...this.suspensionCompressions] as [
         number,
@@ -289,11 +290,15 @@ export class VehiclePhysicsEngine {
     const cfg = this.cfg;
     const maxSpeed = cfg.maxSpeed * this.spec.maxSpeedScale;
 
-    // 1. Progressive steering buildup & speed-sensitive lock
+    // 1. Progressive steering buildup & speed-sensitive damping
+    // At low speed: quick response; at high speed: higher damping for stability
+    const speedNorm = Math.min(1, Math.hypot(this.vx, this.vy) / maxSpeed);
+    const dampFactor = 1 - speedNorm * 0.32;
     const rampRate =
-      Math.abs(input.steer) < 0.05 ? cfg.steerRampRate * 1.45 : cfg.steerRampRate;
+      (Math.abs(input.steer) < 0.05 ? cfg.steerRampRate * 1.5 : cfg.steerRampRate) *
+      dampFactor;
     const steerDelta = input.steer - this.steerSmoothed;
-    const maxStep = rampRate * dt;
+    const maxStep = Math.max(2.5, rampRate) * dt;
     if (Math.abs(steerDelta) <= maxStep) {
       this.steerSmoothed = input.steer;
     } else {
@@ -439,31 +444,28 @@ export class VehiclePhysicsEngine {
       Math.min(0.25, -longAccel * 0.00055 * cfg.weightTransferCoeff)
     );
 
-    // 8. Bicycle / Ackermann steering + understeer + ESC yaw stability
-    if (Math.abs(forwardSpeed) > 3) {
-      const speedFactor = Math.min(1, Math.abs(forwardSpeed) / 70);
-      const steerAngleRad =
-        this.steerSmoothed *
-        cfg.maxSteerAngleRad *
-        (this.isDrifting ? cfg.driftTurnMultiplier : 1);
+    // 8. Bicycle / Ackermann steering with realistic low-speed lock & high-speed stability
+    // Max front wheel lock: 0.56 rad (~32 deg) at low speed, tapering to 0.22 rad (~12.6 deg) at top speed
+    const maxLockRad = 0.56 - speedRatio * 0.34;
+    const wheelSteerRad =
+      this.steerSmoothed *
+      Math.max(0.2, maxLockRad) *
+      (this.isDrifting ? cfg.driftTurnMultiplier : 1);
+    this.currentWheelSteerRad = wheelSteerRad;
 
+    if (Math.abs(forwardSpeed) > 2.5) {
+      const lowSpeedBoost = Math.min(1, Math.abs(forwardSpeed) / 38);
       const ackermannYaw =
-        (forwardSpeed / cfg.wheelbase) * Math.tan(steerAngleRad);
-      const understeerFactor = this.isDrifting
-        ? 1.0
-        : (1 - Math.min(0.26, speedRatio * 0.26)) * (1 + frontWeightBias * 0.6);
-
-      // ABS preserves steering under braking; locked brakes lose 40% steer authority
+        (forwardSpeed / cfg.wheelbase) * Math.tan(wheelSteerRad);
+      const weightBalance = 1 + frontWeightBias * 0.55;
       const brakeSteerAuthority =
-        input.brake && !this.settings.abs && !this.isDrifting ? 0.6 : 1.0;
+        input.brake && !this.settings.abs && !this.isDrifting ? 0.65 : 1.0;
 
-      const reverseSign = forwardSpeed >= 0 ? 1 : 1;
       this.angle +=
         ackermannYaw *
-        speedFactor *
-        understeerFactor *
+        lowSpeedBoost *
+        weightBalance *
         brakeSteerAuthority *
-        reverseSign *
         dt;
     }
 
@@ -511,9 +513,9 @@ export class VehiclePhysicsEngine {
 
     this.wheelSpinAngle += (forwardSpeed / 14) * dt;
 
-    // Keep Cannon world stepping for suspension/contact state
-    this.vehicle.setSteeringValue(this.steerSmoothed * 0.45, 0);
-    this.vehicle.setSteeringValue(this.steerSmoothed * 0.45, 1);
+    // Keep Cannon world & RaycastVehicle synchronized with wheel steering angle
+    this.vehicle.setSteeringValue(this.currentWheelSteerRad, 0);
+    this.vehicle.setSteeringValue(this.currentWheelSteerRad, 1);
     this.world.step(dt);
   }
 }
