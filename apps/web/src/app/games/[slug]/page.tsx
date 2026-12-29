@@ -43,9 +43,17 @@ import {
   loadGameSettings,
   saveGameSettings,
   type GameSettings,
-  type SteeringAssistLevel
+  type GraphicsQuality,
+  type SteeringAssistLevel,
+  type TouchSteeringMode
 } from '@/games/car-race/settings';
-import type { WeatherMode } from '@/games/car-race/types';
+import type { WeatherMode, RadarBlip } from '@/games/car-race/types';
+import {
+  loadPoliceChaseLeaderboard,
+  savePoliceChaseScore,
+  type ChaseScoreBreakdown,
+  type PoliceChaseLeaderboardEntry
+} from '@/games/car-race/police/ChaseScoreSystem';
 import { connectToGameRoom } from '@/lib/colyseus';
 import { getSavedNickname, getSavedVehicleColor } from '@/lib/player';
 import { getCurrentUser } from '@/lib/supabase';
@@ -75,6 +83,16 @@ interface HudSnapshot {
   health?: number;
   isWrecked?: boolean;
   carName?: string;
+  wantedStars?: number;
+  lastViolation?: { id: number; title: string; stars: number } | null;
+  evadeProgress?: number;
+  bustProgress?: number;
+  isBusted?: boolean;
+  radioChatter?: string | null;
+  policeCount?: number;
+  chaseScore?: ChaseScoreBreakdown;
+  radarBlips?: RadarBlip[];
+  playerAngle?: number;
 }
 
 function formatOrdinal(n: number): string {
@@ -111,7 +129,8 @@ function GameRoomContent() {
   const modeInfo =
     MODE_CATALOG.find((m) => m.id === rawRaceMode) ?? MODE_CATALOG[0];
   const raceMode = modeInfo.id;
-  const isOfflineFreeRoam = raceMode === 'free-roam';
+  const isPoliceChase = raceMode === 'police-chase';
+  const isOfflineFreeRoam = raceMode === 'free-roam' || isPoliceChase;
 
   const rawCar = searchParams.get('car');
   const carId =
@@ -156,6 +175,14 @@ function GameRoomContent() {
   const [showSettings, setShowSettings] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
   const [weather, setWeather] = useState<WeatherMode>(initialWeather);
+  const [showChaseTutorial, setShowChaseTutorial] = useState<boolean>(() => {
+    if (typeof window === 'undefined' || !isPoliceChase) return false;
+    return window.localStorage.getItem('gamehub_chase_tutorial_seen') !== '1';
+  });
+  const [chaseLeaderboard, setChaseLeaderboard] = useState<
+    PoliceChaseLeaderboardEntry[]
+  >(() => (typeof window !== 'undefined' ? loadPoliceChaseLeaderboard() : []));
+  const scoreSavedRef = useRef(false);
   const [gameSettings, setGameSettings] = useState<GameSettings>(() =>
     typeof window !== 'undefined' ? loadGameSettings() : DEFAULT_GAME_SETTINGS
   );
@@ -164,6 +191,7 @@ function GameRoomContent() {
   const cameraCycleRef = useRef<(() => string | void) | null>(null);
   const muteSetRef = useRef<((muted: boolean) => void) | null>(null);
   const weatherSetRef = useRef<((w: WeatherMode) => void) | null>(null);
+  const restartPursuitRef = useRef<(() => void) | null>(null);
   const settingsUpdateRef = useRef<
     ((patch: Partial<GameSettings>) => GameSettings) | null
   >(null);
@@ -304,6 +332,21 @@ function GameRoomContent() {
       const callbacks = {
         onHudUpdate: (nextHud: HudSnapshot) => {
           setHud(nextHud);
+          if (
+            nextHud.isBusted &&
+            !scoreSavedRef.current &&
+            nextHud.chaseScore
+          ) {
+            scoreSavedRef.current = true;
+            const updated = savePoliceChaseScore({
+              score: nextHud.chaseScore.totalScore,
+              mapName: mapInfo.name,
+              carName: nextHud.carName ?? 'Car',
+              distanceMeters: nextHud.chaseScore.distanceMeters,
+              maxStars: nextHud.wantedStars ?? 1
+            });
+            setChaseLeaderboard(updated);
+          }
         },
         onCountdown: (countdown: number) => {
           setHud((prev) => ({ ...prev, phase: 'countdown', countdown }));
@@ -327,8 +370,12 @@ function GameRoomContent() {
           getSettings?: () => GameSettings;
           updateSettings?: (patch: Partial<GameSettings>) => GameSettings;
           setMuted?: (muted: boolean) => void;
+          restartPursuit?: () => void;
         }) => {
           cameraCycleRef.current = () => ctrl.cycleCamera();
+          if (ctrl.restartPursuit) {
+            restartPursuitRef.current = ctrl.restartPursuit;
+          }
           if (ctrl.setWeather) {
             weatherSetRef.current = ctrl.setWeather;
           }
@@ -591,6 +638,221 @@ function GameRoomContent() {
             {/* Asphalt-Style Racing HUD */}
         {connectionState === 'connected' && (
           <>
+            {/* Wanted Stars (1–5), Evade/Bust Bar & Radio Chatter */}
+            {slug === 'car-race' && (hud.wantedStars ?? 0) > 0 && (
+              <div className="pointer-events-none absolute right-3 top-14 z-20 flex flex-col items-end gap-1.5 sm:right-5 sm:top-16">
+                <div className="flex items-center gap-1.5 rounded-xl border border-amber-500/50 bg-slate-950/85 px-3 py-1.5 shadow-xl backdrop-blur-md">
+                  {Array.from({ length: 5 }).map((_, idx) => {
+                    const active = idx < (hud.wantedStars ?? 0);
+                    return (
+                      <span
+                        key={idx}
+                        className={`text-sm leading-none ${
+                          active
+                            ? 'animate-pulse text-amber-400 drop-shadow-[0_0_6px_rgba(251,191,36,0.85)]'
+                            : 'text-slate-700'
+                        }`}
+                      >
+                        ★
+                      </span>
+                    );
+                  })}
+                  {(hud.policeCount ?? 0) > 0 && (
+                    <span className="ml-1.5 rounded bg-blue-600/80 px-1.5 py-0.5 text-[9px] font-black text-white">
+                      {hud.policeCount} UNITS
+                    </span>
+                  )}
+                </div>
+
+                {(hud.evadeProgress ?? 0) > 0 && (
+                  <div className="w-40 rounded-lg border border-cyan-500/40 bg-slate-950/85 px-2.5 py-1 backdrop-blur-md">
+                    <div className="mb-0.5 flex justify-between text-[9px] font-black uppercase text-cyan-300">
+                      <span>Evading</span>
+                      <span>{hud.evadeProgress}%</span>
+                    </div>
+                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+                      <div
+                        className="h-full bg-cyan-400 transition-all duration-100"
+                        style={{ width: `${hud.evadeProgress}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {(hud.bustProgress ?? 0) > 0 && (
+                  <div className="w-40 rounded-lg border border-rose-500/60 bg-rose-950/90 px-2.5 py-1 backdrop-blur-md">
+                    <div className="mb-0.5 flex justify-between text-[9px] font-black uppercase text-rose-300">
+                      <span>BUSTED!</span>
+                      <span>{hud.bustProgress}%</span>
+                    </div>
+                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-900">
+                      <div
+                        className="h-full bg-rose-500 transition-all duration-100"
+                        style={{ width: `${hud.bustProgress}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {slug === 'car-race' && hud.radioChatter && (
+              <div className="pointer-events-none absolute inset-x-0 top-24 z-20 flex justify-center">
+                <div className="rounded-lg border border-blue-500/40 bg-slate-950/85 px-3.5 py-1 text-center shadow-lg backdrop-blur-md">
+                  <p className="font-mono text-[10px] font-bold uppercase tracking-wider text-blue-300">
+                    {hud.radioChatter}
+                  </p>
+                </div>
+              </div>
+            )}
+
+            {/* Police Radar / Minimap (Offline Free Roam & Police Chase) */}
+            {slug === 'car-race' && isOfflineFreeRoam && (
+              <div className="pointer-events-none absolute bottom-40 left-3 z-20 md:bottom-6 md:left-6">
+                <div className="relative h-24 w-24 overflow-hidden rounded-full border-2 border-cyan-500/40 bg-slate-950/80 shadow-xl backdrop-blur-md">
+                  <div className="absolute inset-3 rounded-full border border-slate-700/60" />
+                  <div className="absolute inset-x-0 top-1/2 h-px bg-slate-800/80" />
+                  <div className="absolute inset-y-0 left-1/2 w-px bg-slate-800/80" />
+                  {/* Player arrow at center */}
+                  <div className="absolute left-1/2 top-1/2 h-2.5 w-2.5 -translate-x-1/2 -translate-y-1/2 rotate-45 bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.9)]" />
+                  {(hud.radarBlips ?? []).map((b, i) => (
+                    <div
+                      key={i}
+                      className={`absolute h-2 w-2 -translate-x-1/2 -translate-y-1/2 rounded-full ${
+                        b.kind === 'police'
+                          ? 'animate-pulse bg-rose-500 shadow-[0_0_6px_rgba(244,63,94,0.9)]'
+                          : b.kind === 'spike'
+                            ? 'bg-amber-400'
+                            : 'bg-slate-400/75'
+                      }`}
+                      style={{
+                        left: `${50 + b.dx * 44}%`,
+                        top: `${50 + b.dz * 44}%`
+                      }}
+                    />
+                  ))}
+                  <span className="absolute bottom-1 left-1/2 -translate-x-1/2 text-[8px] font-black uppercase tracking-widest text-cyan-400/80">
+                    Radar
+                  </span>
+                </div>
+              </div>
+            )}
+
+            {/* Police Chase Tutorial Overlay */}
+            {slug === 'car-race' && isPoliceChase && showChaseTutorial && (
+              <div className="absolute inset-0 z-40 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-sm">
+                <div className="w-full max-w-md rounded-2xl border border-cyan-500/40 bg-slate-900 p-5 shadow-2xl">
+                  <h3 className="text-lg font-black uppercase tracking-wider text-white">
+                    Police Chase Briefing
+                  </h3>
+                  <ul className="mt-3 space-y-2 text-xs text-slate-300">
+                    <li>
+                      <strong className="text-amber-300">1–5 Wanted Stars:</strong>{' '}
+                      More police cruisers, roadblocks, spike strips (3★+), and a tracking helicopter (4★+) deploy as your heat rises.
+                    </li>
+                    <li>
+                      <strong className="text-cyan-300">How to Escape:</strong>{' '}
+                      Break line-of-sight and stay out of radar range to fill the <em>Evading</em> bar and earn a +1,000 PT bonus.
+                    </li>
+                    <li>
+                      <strong className="text-rose-300">Avoid Getting Busted:</strong>{' '}
+                      Do not get pinned at low speed or wreck your hull!
+                    </li>
+                  </ul>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowChaseTutorial(false);
+                      window.localStorage.setItem('gamehub_chase_tutorial_seen', '1');
+                    }}
+                    className="mt-4 w-full rounded-xl bg-cyan-500 py-2.5 text-xs font-black uppercase tracking-wider text-slate-950 transition hover:bg-cyan-400"
+                  >
+                    Hit the Road
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {slug === 'car-race' && hud.isBusted && (
+              <div className="absolute inset-0 z-40 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-md">
+                <div className="w-full max-w-md rounded-2xl border border-rose-500/60 bg-slate-900 p-6 text-center shadow-2xl">
+                  <p className="text-xs font-black uppercase tracking-[0.25em] text-rose-400">
+                    Pursuit Ended
+                  </p>
+                  <h2 className="mt-1 text-4xl font-black uppercase italic tracking-tight text-white">
+                    BUSTED
+                  </h2>
+                  {hud.chaseScore && (
+                    <div className="mt-3 rounded-xl border border-slate-800 bg-slate-950/80 p-3 text-left text-xs">
+                      <div className="flex items-center justify-between border-b border-slate-800 pb-2">
+                        <span className="font-bold text-slate-400">Final Score</span>
+                        <span className="font-mono text-lg font-black text-amber-300">
+                          {hud.chaseScore.totalScore.toLocaleString()}
+                        </span>
+                      </div>
+                      <div className="mt-2 grid grid-cols-2 gap-1.5 text-[11px] text-slate-300">
+                        <span>Distance ({hud.chaseScore.distanceMeters}m):</span>
+                        <span className="text-right font-mono">{hud.chaseScore.distanceScore}</span>
+                        <span>Near Misses ({hud.chaseScore.nearMissCount}):</span>
+                        <span className="text-right font-mono">{hud.chaseScore.nearMissScore}</span>
+                        <span>Drift Points:</span>
+                        <span className="text-right font-mono">{hud.chaseScore.driftScore}</span>
+                        <span>Police Damage:</span>
+                        <span className="text-right font-mono">{hud.chaseScore.policeDamageScore}</span>
+                      </div>
+                    </div>
+                  )}
+                  {chaseLeaderboard.length > 0 && (
+                    <div className="mt-3 rounded-xl border border-slate-800 bg-slate-950/60 p-3 text-left">
+                      <p className="mb-1.5 text-[10px] font-black uppercase tracking-widest text-cyan-400">
+                        Local High Scores
+                      </p>
+                      <div className="space-y-1 text-[11px] text-slate-300">
+                        {chaseLeaderboard.slice(0, 5).map((entry, idx) => (
+                          <div key={entry.id} className="flex justify-between">
+                            <span>
+                              #{idx + 1} {entry.mapName} ({entry.maxStars}★)
+                            </span>
+                            <span className="font-mono font-bold text-white">
+                              {entry.score.toLocaleString()}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                  <div className="mt-5 flex gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        scoreSavedRef.current = false;
+                        restartPursuitRef.current?.();
+                      }}
+                      className="flex-1 rounded-xl bg-rose-600 py-2.5 text-xs font-black uppercase tracking-wider text-white transition hover:bg-rose-500"
+                    >
+                      Retry Pursuit
+                    </button>
+                    <Link
+                      href="/"
+                      className="flex-1 rounded-xl border border-slate-700 bg-slate-800 py-2.5 text-xs font-black uppercase tracking-wider text-slate-200 transition hover:bg-slate-700"
+                    >
+                      Back to Hub
+                    </Link>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {slug === 'car-race' && hud.lastViolation && (
+              <div className="pointer-events-none absolute inset-x-0 top-14 z-20 flex justify-center sm:top-16">
+                <div className="rounded-xl border border-rose-500/70 bg-slate-950/90 px-4 py-1.5 text-center shadow-2xl backdrop-blur-md">
+                  <p className="text-[11px] font-black uppercase tracking-widest text-rose-400">
+                    Violation • {hud.lastViolation.title}
+                  </p>
+                </div>
+              </div>
+            )}
+
             {/* Wrecked Banner */}
             {hud.isWrecked && (
               <div className="pointer-events-none absolute inset-x-0 top-24 z-20 flex justify-center">
@@ -739,6 +1001,60 @@ function GameRoomContent() {
                       )}
                     </div>
                   </div>
+
+                  <div className="rounded-lg border border-slate-800 bg-slate-900/70 p-2.5">
+                    <div className="mb-1.5 flex items-center justify-between">
+                      <span className="font-semibold text-slate-200">
+                        Touch Steering
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-1">
+                      {(['wheel', 'gyro'] as TouchSteeringMode[]).map((m) => (
+                        <button
+                          key={m}
+                          type="button"
+                          onClick={() =>
+                            handleUpdateSettings({ touchSteeringMode: m })
+                          }
+                          className={`rounded-md py-1 text-[11px] font-bold uppercase transition ${
+                            gameSettings.touchSteeringMode === m
+                              ? 'bg-cyan-500 text-slate-950'
+                              : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                          }`}
+                        >
+                          {m === 'wheel' ? 'Wheel' : 'Gyroscope'}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="rounded-lg border border-slate-800 bg-slate-900/70 p-2.5">
+                    <div className="mb-1.5 flex items-center justify-between">
+                      <span className="font-semibold text-slate-200">
+                        Graphics Quality
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-3 gap-1">
+                      {(['low', 'medium', 'high'] as GraphicsQuality[]).map(
+                        (q) => (
+                          <button
+                            key={q}
+                            type="button"
+                            onClick={() =>
+                              handleUpdateSettings({ graphicsQuality: q })
+                            }
+                            className={`rounded-md py-1 text-[11px] font-bold uppercase transition ${
+                              gameSettings.graphicsQuality === q
+                                ? 'bg-cyan-500 text-slate-950'
+                                : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                            }`}
+                          >
+                            {q}
+                          </button>
+                        )
+                      )}
+                    </div>
+                  </div>
                 </div>
               </div>
             )}
@@ -748,11 +1064,21 @@ function GameRoomContent() {
                 <div className="flex -skew-x-12 items-center gap-2.5 rounded-xl border border-emerald-500/40 bg-slate-950/80 px-4 py-2 shadow-xl backdrop-blur-md">
                   <div className="skew-x-12">
                     <p className="text-[9px] font-black uppercase tracking-widest text-emerald-400">
-                      Offline Mode
+                      {isPoliceChase ? 'Police Chase • Endless' : 'Offline Mode'}
                     </p>
                     <p className="text-sm font-black uppercase tracking-wider text-white">
-                      Free Roam • {mapInfo.name}
+                      {isPoliceChase ? 'Pursuit' : 'Free Roam'} • {mapInfo.name}
                     </p>
+                    {hud.chaseScore && (
+                      <div className="mt-1 flex items-center gap-2 font-mono text-[11px] font-black text-amber-300">
+                        <span>{hud.chaseScore.totalScore.toLocaleString()} PTS</span>
+                        {hud.chaseScore.nearMissCount > 0 && (
+                          <span className="rounded bg-amber-500/20 px-1 text-[9px] text-amber-200">
+                            {hud.chaseScore.nearMissCount} NEAR MISS
+                          </span>
+                        )}
+                      </div>
+                    )}
                     {typeof hud.health === 'number' && (
                       <div className="mt-1.5 flex items-center gap-2">
                         <span className="text-[9px] font-bold uppercase tracking-wider text-slate-400">
@@ -1075,7 +1401,11 @@ function GameRoomContent() {
           </div>
         )}
 
-        <TouchControls inputRef={touchInputRef} />
+        <TouchControls
+          inputRef={touchInputRef}
+          steeringMode={gameSettings.touchSteeringMode}
+          onCycleCamera={handleCycleCamera}
+        />
       </div>
     </div>
   );

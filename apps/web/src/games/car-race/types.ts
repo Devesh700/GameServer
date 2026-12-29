@@ -9,6 +9,13 @@ import type {
 
 import type { GameSettings } from './settings';
 import type { CarSpec } from './physics/VehiclePhysics';
+import type { ChaseScoreBreakdown } from './police/ChaseScoreSystem';
+
+export interface RadarBlip {
+  dx: number; // -1..1 relative to player
+  dz: number; // -1..1 relative to player
+  kind: 'police' | 'traffic' | 'spike';
+}
 
 export type TouchInputState = Omit<PlayerInput, 'seq'>;
 
@@ -35,6 +42,16 @@ export interface CarRaceHudState {
   health?: number;
   isWrecked?: boolean;
   carName?: string;
+  wantedStars?: number;
+  lastViolation?: { id: number; title: string; stars: number } | null;
+  evadeProgress?: number;
+  bustProgress?: number;
+  isBusted?: boolean;
+  radioChatter?: string | null;
+  policeCount?: number;
+  chaseScore?: ChaseScoreBreakdown;
+  radarBlips?: RadarBlip[];
+  playerAngle?: number;
 }
 
 export interface CarRaceControls {
@@ -44,6 +61,7 @@ export interface CarRaceControls {
   getSettings: () => GameSettings;
   updateSettings: (patch: Partial<GameSettings>) => GameSettings;
   setMuted?: (muted: boolean) => void;
+  restartPursuit?: () => void;
 }
 
 export interface CarRaceCallbacks {

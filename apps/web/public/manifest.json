@@ -1,0 +1,10 @@
+{
+  "name": "GameHub — 3D Racing & Police Chase",
+  "short_name": "GameHub",
+  "description": "Free 3D multiplayer and offline car & motorbike racing in your browser.",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#05070e",
+  "theme_color": "#06b6d4"
+}

@@ -1,0 +1,271 @@
+import type { TrackConfig, Vec2 } from '@gamehub/shared';
+import type { CarSpec } from '../physics/VehiclePhysics';
+import type { TrafficLightNode } from '../track3d';
+
+export interface TrafficVehicle {
+  id: string;
+  carId: CarSpec['id'];
+  displayName: string;
+  color: string;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  angle: number;
+  speed: number;
+  targetSpeed: number;
+  waypointIndex: number;
+  laneOffset: number; // positive = right-hand lane
+  health: number;
+  isWrecked: boolean;
+  wreckTimer: number;
+}
+
+const TRAFFIC_NAMES = [
+  'Cruiser',
+  'Veloce',
+  'NightRun',
+  'Strada',
+  'CivicAI',
+  'MetroCab',
+  'Touring'
+];
+
+const TRAFFIC_COLORS = [
+  '#ef4444',
+  '#10b981',
+  '#eab308',
+  '#64748b',
+  '#e2e8f0',
+  '#06b6d4',
+  '#f97316'
+];
+
+const CAR_CLASSES: CarSpec['id'][] = [
+  'sedan',
+  'suv',
+  'sports',
+  'sedan',
+  'suv',
+  'sedan',
+  'sedan'
+];
+
+function normalizeAngle(a: number): number {
+  let r = a;
+  while (r > Math.PI) r -= Math.PI * 2;
+  while (r < -Math.PI) r += Math.PI * 2;
+  return r;
+}
+
+export class TrafficManager {
+  readonly vehicles: TrafficVehicle[] = [];
+  private track: TrackConfig;
+
+  constructor(track: TrackConfig, count = 7) {
+    this.track = track;
+    this.spawnInitial(count);
+  }
+
+  private spawnInitial(count: number): void {
+    const wps = this.track.waypoints;
+    if (wps.length < 2) return;
+
+    for (let i = 0; i < count; i++) {
+      const wpIdx =
+        Math.floor(((i + 1) / (count + 1)) * wps.length) % wps.length;
+      const wp = wps[wpIdx];
+      const nextWp = wps[(wpIdx + 1) % wps.length];
+      const angle = Math.atan2(nextWp.y - wp.y, nextWp.x - wp.x);
+
+      // Keep civilian traffic on the right-hand lane (+24 or +44 px from centerline)
+      const laneOffset = i % 2 === 0 ? 24 : 44;
+      const rx = -Math.sin(angle);
+      const ry = Math.cos(angle);
+      const targetSpeed = 125 + (i % 3) * 20;
+
+      this.vehicles.push({
+        id: `traffic-${i + 1}`,
+        carId: CAR_CLASSES[i % CAR_CLASSES.length],
+        displayName: TRAFFIC_NAMES[i % TRAFFIC_NAMES.length],
+        color: TRAFFIC_COLORS[i % TRAFFIC_COLORS.length],
+        x: wp.x + rx * laneOffset,
+        y: wp.y + ry * laneOffset,
+        vx: Math.cos(angle) * targetSpeed,
+        vy: Math.sin(angle) * targetSpeed,
+        angle,
+        speed: targetSpeed,
+        targetSpeed,
+        waypointIndex: (wpIdx + 1) % wps.length,
+        laneOffset,
+        health: 100,
+        isWrecked: false,
+        wreckTimer: 0
+      });
+    }
+  }
+
+  update(
+    dt: number,
+    player: { x: number; y: number; vx: number; vy: number; speed: number },
+    trafficLights: TrafficLightNode[],
+    onWreckSmoke?: (x: number, z: number) => void
+  ): void {
+    const wps = this.track.waypoints;
+    if (wps.length < 2) return;
+
+    for (const car of this.vehicles) {
+      if (car.isWrecked) {
+        car.speed *= Math.exp(-3.5 * dt);
+        car.vx *= Math.exp(-3.5 * dt);
+        car.vy *= Math.exp(-3.5 * dt);
+        car.x += car.vx * dt;
+        car.y += car.vy * dt;
+        car.wreckTimer -= dt;
+        if (Math.random() < 0.35) {
+          onWreckSmoke?.(car.x, car.y);
+        }
+        if (car.wreckTimer <= 0) {
+          const wp = wps[car.waypointIndex % wps.length];
+          const nextWp = wps[(car.waypointIndex + 1) % wps.length];
+          const ang = Math.atan2(nextWp.y - wp.y, nextWp.x - wp.x);
+          car.angle = ang;
+          car.x = wp.x - Math.sin(ang) * car.laneOffset;
+          car.y = wp.y + Math.cos(ang) * car.laneOffset;
+          car.speed = car.targetSpeed;
+          car.vx = Math.cos(ang) * car.speed;
+          car.vy = Math.sin(ang) * car.speed;
+          car.health = 100;
+          car.isWrecked = false;
+        }
+        continue;
+      }
+
+      const wp = wps[car.waypointIndex % wps.length];
+      const nextWp = wps[(car.waypointIndex + 1) % wps.length];
+      const segAngle = Math.atan2(nextWp.y - wp.y, nextWp.x - wp.x);
+      const tx = wp.x - Math.sin(segAngle) * car.laneOffset;
+      const ty = wp.y + Math.cos(segAngle) * car.laneOffset;
+
+      const dx = tx - car.x;
+      const dy = ty - car.y;
+      if (dx * dx + dy * dy < 115 * 115) {
+        car.waypointIndex = (car.waypointIndex + 1) % wps.length;
+      }
+
+      const targetAngle = Math.atan2(dy, dx);
+      let desiredSpeed = car.targetSpeed;
+
+      // 1. Stop at Red / Amber Traffic Lights ahead
+      const fx = Math.cos(car.angle);
+      const fy = Math.sin(car.angle);
+      for (const tl of trafficLights) {
+        if (tl.state === 'red' || tl.state === 'amber') {
+          const lx = tl.x - car.x;
+          const ly = tl.z - car.y;
+          const aheadDist = lx * fx + ly * fy;
+          const latDist = Math.abs(-lx * fy + ly * fx);
+          if (aheadDist > 25 && aheadDist < 145 && latDist < 85) {
+            desiredSpeed = 0;
+            break;
+          }
+        }
+      }
+
+      // 2. Yield / slow down for cars ahead in same lane
+      for (const other of this.vehicles) {
+        if (other.id === car.id) continue;
+        const ox = other.x - car.x;
+        const oy = other.y - car.y;
+        const ahead = ox * fx + oy * fy;
+        const lat = Math.abs(-ox * fy + oy * fx);
+        if (ahead > 20 && ahead < 105 && lat < 26) {
+          desiredSpeed = Math.min(desiredSpeed, Math.max(0, other.speed * 0.85));
+        }
+      }
+
+      // 3. React to player (yield/brake if player is directly in front or cutting in)
+      const px = player.x - car.x;
+      const py = player.y - car.y;
+      const playerAhead = px * fx + py * fy;
+      const playerLat = -px * fy + py * fx;
+      let avoidSteer = 0;
+      if (playerAhead > 15 && playerAhead < 130 && Math.abs(playerLat) < 34) {
+        desiredSpeed = Math.min(desiredSpeed, 30);
+        avoidSteer = playerLat > 0 ? -0.35 : 0.35;
+      }
+
+      const diff = normalizeAngle(targetAngle - car.angle) + avoidSteer;
+      car.angle = normalizeAngle(
+        car.angle + Math.max(-2.6 * dt, Math.min(2.6 * dt, diff * 3.0 * dt))
+      );
+
+      const accelRate = desiredSpeed < car.speed ? 260 : 120;
+      if (car.speed < desiredSpeed) {
+        car.speed = Math.min(desiredSpeed, car.speed + accelRate * dt);
+      } else {
+        car.speed = Math.max(desiredSpeed, car.speed - accelRate * dt);
+      }
+
+      car.vx = Math.cos(car.angle) * car.speed;
+      car.vy = Math.sin(car.angle) * car.speed;
+      car.x += car.vx * dt;
+      car.y += car.vy * dt;
+    }
+
+    // Traffic-to-traffic elastic collision
+    const minDist = 38;
+    for (let i = 0; i < this.vehicles.length; i++) {
+      for (let j = i + 1; j < this.vehicles.length; j++) {
+        const a = this.vehicles[i];
+        const b = this.vehicles[j];
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const dist = Math.hypot(dx, dy);
+        if (dist > 0.001 && dist < minDist) {
+          const nx = dx / dist;
+          const ny = dy / dist;
+          const overlap = (minDist - dist) * 0.5;
+          a.x -= nx * overlap;
+          a.y -= ny * overlap;
+          b.x += nx * overlap;
+          b.y += ny * overlap;
+          a.speed *= 0.85;
+          b.speed *= 0.85;
+        }
+      }
+    }
+  }
+}
+
+export function getNearestTrackDirection(
+  x: number,
+  y: number,
+  waypoints: Vec2[]
+): { tx: number; ty: number; distSq: number } {
+  let bestDistSq = Number.POSITIVE_INFINITY;
+  let bestTx = 1;
+  let bestTy = 0;
+  for (let i = 0; i < waypoints.length; i++) {
+    const a = waypoints[i];
+    const b = waypoints[(i + 1) % waypoints.length];
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const lenSq = dx * dx + dy * dy;
+    if (lenSq < 1e-4) continue;
+    const t = Math.max(
+      0,
+      Math.min(1, ((x - a.x) * dx + (y - a.y) * dy) / lenSq)
+    );
+    const px = a.x + dx * t;
+    const py = a.y + dy * t;
+    const dSq = (x - px) * (x - px) + (y - py) * (y - py);
+    if (dSq < bestDistSq) {
+      bestDistSq = dSq;
+      const len = Math.sqrt(lenSq);
+      bestTx = dx / len;
+      bestTy = dy / len;
+    }
+  }
+  return { tx: bestTx, ty: bestTy, distSq: bestDistSq };
+}

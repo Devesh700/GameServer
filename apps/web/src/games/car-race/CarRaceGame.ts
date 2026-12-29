@@ -15,6 +15,7 @@ import {
   type Vec2
 } from '@gamehub/shared';
 import { createCarMesh3D, type CarMesh3D } from './carMesh3d';
+import { TrafficManager, type TrafficVehicle } from './ai/TrafficManager';
 import { SoundEngine } from './audio/SoundEngine';
 import { InputManager } from './input/InputManager';
 import { ParticleSystem3D } from './particles3d';
@@ -23,6 +24,9 @@ import {
   VehiclePhysicsEngine,
   type CarSpec
 } from './physics/VehiclePhysics';
+import { PoliceAIManager } from './police/PoliceAIManager';
+import { ChaseScoreSystem } from './police/ChaseScoreSystem';
+import { WantedSystem } from './police/WantedSystem';
 import {
   loadGameSettings,
   saveGameSettings,
@@ -40,6 +44,7 @@ import type {
   CarRaceCallbacks,
   CarRaceHudState,
   CarRaceMountOptions,
+  RadarBlip,
   ServerVehicleSnapshot,
   TouchInputState,
   WeatherMode
@@ -354,7 +359,15 @@ export class CarRaceGame {
 
   private readonly serverVehicles = new Map<string, ServerVehicleSnapshot>();
   private readonly visuals = new Map<string, VehicleVisualState>();
-  private readonly offlineTraffic: OfflineTrafficCar[] = [];
+  private trafficManager: TrafficManager | null = null;
+  private readonly wantedSystem = new WantedSystem();
+  private readonly policeAI: PoliceAIManager;
+  private readonly chaseScore = new ChaseScoreSystem();
+  private evadeProgress = 0;
+  private bustProgress = 0;
+  private isBusted = false;
+  private radioChatter: string | null = null;
+  private spikeSlowTimer = 0;
   private readonly pendingInputs: PlayerInput[] = [];
   private readonly unsubHandlers: Array<() => void> = [];
 
@@ -409,6 +422,8 @@ export class CarRaceGame {
 
   private cameraShake = 0;
   private slowMoTimer = 0;
+  private isPortrait = false;
+  private lowFpsTimer = 0;
   private camPos = new THREE.Vector3();
   private camTarget = new THREE.Vector3();
   private camInitialized = false;
@@ -447,6 +462,7 @@ export class CarRaceGame {
 
     const width = this.container.clientWidth || 1280;
     const height = this.container.clientHeight || 720;
+    this.isPortrait = height > width;
 
     // WebGL Renderer with ACES Filmic Tone Mapping & PCF Soft Shadows
     this.renderer = new THREE.WebGLRenderer({
@@ -550,9 +566,11 @@ export class CarRaceGame {
 
     this.particles = new ParticleSystem3D();
     this.scene.add(this.particles.group);
+    this.policeAI = new PoliceAIManager(this.scene, this.track);
 
     // Modular Settings, Unified Input (Keyboard/Gamepad/Touch/Gyro) & Cannon-es Physics
     this.settings = loadGameSettings();
+    this.applyGraphicsQuality();
     this.inputManager = new InputManager({
       touchInputRef: this.touchInputRef,
       settings: this.settings,
@@ -587,7 +605,8 @@ export class CarRaceGame {
       setWeather: (weather: WeatherMode) => this.setWeather(weather),
       getSettings: () => ({ ...this.settings }),
       updateSettings: (patch: Partial<GameSettings>) => this.updateSettings(patch),
-      setMuted: (muted: boolean) => this.soundEngine.setMuted(muted)
+      setMuted: (muted: boolean) => this.soundEngine.setMuted(muted),
+      restartPursuit: () => this.restartPursuit()
     });
 
     // Initialize either Offline Free Roam OR Colyseus room sync
@@ -624,6 +643,34 @@ export class CarRaceGame {
     this.soundEngine.unlock();
   };
 
+  restartPursuit(): void {
+    this.wantedSystem.reset();
+    this.policeAI.resetPursuit();
+    this.chaseScore.reset();
+    this.evadeProgress = 0;
+    this.bustProgress = 0;
+    this.isBusted = false;
+    this.radioChatter = null;
+    this.spikeSlowTimer = 0;
+    this.soundEngine.setSiren(false);
+
+    if (this.mode === 'police-chase') {
+      this.wantedSystem.addCrime('reckless', 'POLICE PURSUIT ACTIVE', 30, 0.1);
+    }
+
+    const spawn = this.track.spawnPoints[0];
+    this.localPred.health = 100;
+    this.localPred.isWrecked = false;
+    this.localPred.x = spawn.x;
+    this.localPred.y = spawn.y;
+    this.localPred.angle = spawn.angle;
+    this.localPred.speed = 0;
+    this.localPred.vx = 0;
+    this.localPred.vy = 0;
+    this.physicsEngine.resetPose(spawn.x, spawn.y, spawn.angle, 0);
+    this.emitHud(true);
+  }
+
   setWeather(weather: WeatherMode): void {
     this.weather = weather;
     const atm = getMapAtmosphere(this.mapId, weather);
@@ -656,7 +703,25 @@ export class CarRaceGame {
     saveGameSettings(this.settings);
     this.inputManager.updateSettings(this.settings);
     this.physicsEngine.setSettings(this.settings);
+    if (patch.graphicsQuality) {
+      this.applyGraphicsQuality();
+    }
     return { ...this.settings };
+  }
+
+  private applyGraphicsQuality(): void {
+    const q = this.settings.graphicsQuality;
+    const maxDpr = q === 'high' ? 2 : q === 'medium' ? 1.35 : 0.9;
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, maxDpr));
+    this.renderer.shadowMap.enabled = q !== 'low';
+    this.sunLight.castShadow = q !== 'low';
+
+    const atm = getMapAtmosphere(this.mapId, this.weather);
+    const farScale = q === 'high' ? 1.0 : q === 'medium' ? 0.8 : 0.58;
+    if (this.scene.fog instanceof THREE.Fog) {
+      this.scene.fog.near = atm.fogNear * farScale;
+      this.scene.fog.far = atm.fogFar * farScale;
+    }
   }
 
   private readonly handlePointerDown = (e: PointerEvent): void => {
@@ -695,6 +760,10 @@ export class CarRaceGame {
     this.orbitPitch = 0;
   };
 
+  private getTrafficCar(id: string): TrafficVehicle | undefined {
+    return this.trafficManager?.vehicles.find((t) => t.id === id);
+  }
+
   private initOfflineFreeRoam(): void {
     this.phase = 'racing';
     this.countdown = 0;
@@ -721,47 +790,10 @@ export class CarRaceGame {
     this.spawnVisual(localSnap, true);
     this.initLocalPrediction(localSnap);
 
-    // Spawn 7 AI traffic cars distributed along track waypoints (mixed sedan/suv/sports/police)
-    const wps = this.track.waypoints;
-    const trafficCount = 7;
-    const carClasses: CarSpec['id'][] = ['sedan', 'suv', 'sports', 'sedan', 'suv', 'sports', 'police'];
-    for (let i = 0; i < trafficCount; i++) {
-      const wpIdx =
-        Math.floor(((i + 1) / (trafficCount + 1)) * wps.length) % wps.length;
-      const wp = wps[wpIdx];
-      const nextWp = wps[(wpIdx + 1) % wps.length];
-      const angle = Math.atan2(nextWp.y - wp.y, nextWp.x - wp.x);
-      const laneOffset = ((i % 3) - 1) * 32;
-      const perpX = -Math.sin(angle) * laneOffset;
-      const perpY = Math.cos(angle) * laneOffset;
-      const targetSpeed = 165 + (i % 4) * 28;
-      const id = `traffic-${i + 1}`;
-      const carClass = carClasses[i % carClasses.length];
-
-      const car: OfflineTrafficCar = {
-        id,
-        carId: carClass,
-        displayName: TRAFFIC_NAMES[i % TRAFFIC_NAMES.length],
-        color: TRAFFIC_COLORS[i % TRAFFIC_COLORS.length],
-        x: wp.x + perpX,
-        y: wp.y + perpY,
-        vx: Math.cos(angle) * targetSpeed,
-        vy: Math.sin(angle) * targetSpeed,
-        angle,
-        speed: targetSpeed,
-        targetSpeed,
-        waypointIndex: (wpIdx + 1) % wps.length,
-        laneOffset,
-        lap: 1,
-        checkpointIndex: 0,
-        health: 100,
-        isWrecked: false,
-        wreckTimer: 0
-      };
-      this.offlineTraffic.push(car);
-
+    this.trafficManager = new TrafficManager(this.track, 7);
+    for (const car of this.trafficManager.vehicles) {
       const snap: ServerVehicleSnapshot = {
-        sessionId: id,
+        sessionId: car.id,
         displayName: car.displayName,
         x: car.x,
         y: car.y,
@@ -777,8 +809,12 @@ export class CarRaceGame {
         vehicleColor: car.color,
         lastProcessedSeq: 0
       };
-      this.serverVehicles.set(id, snap);
-      this.spawnVisual(snap, false, carClass);
+      this.serverVehicles.set(car.id, snap);
+      this.spawnVisual(snap, false, car.carId);
+    }
+
+    if (this.mode === 'police-chase') {
+      this.wantedSystem.addCrime('reckless', 'POLICE PURSUIT ACTIVE', 30, 0.1);
     }
 
     this.callbacks?.onRaceStart?.();
@@ -817,6 +853,7 @@ export class CarRaceGame {
     if (this.isDestroyed) return;
     const width = this.container.clientWidth || 1280;
     const height = this.container.clientHeight || 720;
+    this.isPortrait = height > width;
     this.camera.aspect = width / height;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(width, height);
@@ -1043,92 +1080,27 @@ export class CarRaceGame {
   }
 
   private stepOfflineTraffic(dt: number): void {
-    const wps = this.track.waypoints;
-    if (wps.length === 0) return;
+    if (!this.trafficManager) return;
+    this.trafficManager.update(
+      dt,
+      {
+        x: this.localPred.x,
+        y: this.localPred.y,
+        vx: this.localPred.vx,
+        vy: this.localPred.vy,
+        speed: this.localPred.speed
+      },
+      this.trackAssets.trafficLights,
+      (x, z) => this.particles.emitSmoke(x, 4, z, true)
+    );
 
-    for (const car of this.offlineTraffic) {
-      if (car.isWrecked) {
-        car.speed *= Math.exp(-3.5 * dt);
-        car.vx *= Math.exp(-3.5 * dt);
-        car.vy *= Math.exp(-3.5 * dt);
-        car.x += car.vx * dt;
-        car.y += car.vy * dt;
-        car.wreckTimer -= dt;
-        if (Math.random() < 0.35) {
-          this.particles.emitSmoke(car.x, 4, car.y, true);
-        }
-        if (car.wreckTimer <= 0) {
-          // Respawn fresh traffic car down the road after wreck linger
-          const wp = wps[car.waypointIndex % wps.length];
-          const nextWp = wps[(car.waypointIndex + 1) % wps.length];
-          car.angle = Math.atan2(nextWp.y - wp.y, nextWp.x - wp.x);
-          car.x = wp.x + car.laneOffset;
-          car.y = wp.y + car.laneOffset;
-          car.speed = car.targetSpeed;
-          car.vx = Math.cos(car.angle) * car.speed;
-          car.vy = Math.sin(car.angle) * car.speed;
-          car.health = 100;
-          car.isWrecked = false;
-        }
-        const snap = this.serverVehicles.get(car.id);
-        if (snap) {
-          snap.x = car.x;
-          snap.y = car.y;
-          snap.angle = car.angle;
-          snap.speed = car.speed;
-        }
-        continue;
-      }
-
-      const wp = wps[car.waypointIndex % wps.length];
-      const tx = wp.x + car.laneOffset;
-      const ty = wp.y + car.laneOffset;
-      const dx = tx - car.x;
-      const dy = ty - car.y;
-      if (dx * dx + dy * dy < 110 * 110) {
-        car.waypointIndex = (car.waypointIndex + 1) % wps.length;
-      }
-
-      const targetAngle = Math.atan2(dy, dx);
-      const diff = normalizeAngle(targetAngle - car.angle);
-      const steer = Math.max(-1, Math.min(1, diff * 1.8));
-      car.angle = normalizeAngle(car.angle + steer * 1.9 * dt);
-      car.speed = lerp(car.speed, car.targetSpeed, 1 - Math.exp(-2.5 * dt));
-
-      car.vx = Math.cos(car.angle) * car.speed;
-      car.vy = Math.sin(car.angle) * car.speed;
-      car.x += car.vx * dt;
-      car.y += car.vy * dt;
-
+    for (const car of this.trafficManager.vehicles) {
       const snap = this.serverVehicles.get(car.id);
       if (snap) {
         snap.x = car.x;
         snap.y = car.y;
         snap.angle = car.angle;
         snap.speed = car.speed;
-      }
-    }
-
-    // Traffic-to-traffic elastic collision
-    const minDist = 38;
-    for (let i = 0; i < this.offlineTraffic.length; i++) {
-      for (let j = i + 1; j < this.offlineTraffic.length; j++) {
-        const a = this.offlineTraffic[i];
-        const b = this.offlineTraffic[j];
-        const dx = b.x - a.x;
-        const dy = b.y - a.y;
-        const dist = Math.hypot(dx, dy);
-        if (dist > 0.001 && dist < minDist) {
-          const nx = dx / dist;
-          const ny = dy / dist;
-          const overlap = (minDist - dist) * 0.5;
-          a.x -= nx * overlap;
-          a.y -= ny * overlap;
-          b.x += nx * overlap;
-          b.y += ny * overlap;
-          a.speed *= 0.85;
-          b.speed *= 0.85;
-        }
       }
     }
   }
@@ -1296,6 +1268,9 @@ export class CarRaceGame {
       this.localPred.vx *= 0.65;
       this.localPred.vy *= 0.65;
       this.triggerImpact(this.localPred.x, this.localPred.y, 6.0, impactForce);
+      if (this.isOfflineFreeRoam && impactForce > 110) {
+        this.wantedSystem.addCrime('hit_barrier', 'PROPERTY DAMAGE (BARRIER)', 20, 5.0);
+      }
     }
     if (hitBarrier) {
       this.physicsEngine.setPositionVelocity(
@@ -1323,9 +1298,7 @@ export class CarRaceGame {
         this.localPred.x += nx * overlap;
         this.localPred.y += ny * overlap;
 
-        const traffic = this.isOfflineFreeRoam
-          ? this.offlineTraffic.find((t) => t.id === id)
-          : undefined;
+        const traffic = this.isOfflineFreeRoam ? this.getTrafficCar(id) : undefined;
         const otherMass = traffic ? CAR_SPECS[traffic.carId].massKg : 1450;
         const invMassA = 1 / myMass;
         const invMassB = 1 / otherMass;
@@ -1345,6 +1318,9 @@ export class CarRaceGame {
           this.localPred.vy *= 0.9;
 
           const impactForce = Math.abs(relVn) * (otherMass / 1400);
+          if (this.isOfflineFreeRoam && impactForce > 45) {
+            this.wantedSystem.addCrime('hit_civilian', 'HIT CIVILIAN VEHICLE', 45, 3.5);
+          }
           if (this.isOfflineFreeRoam && impactForce > 60) {
             const dmg = (impactForce - 60) * 0.14;
             this.localPred.health = Math.max(0, this.localPred.health - dmg);
@@ -1603,9 +1579,7 @@ export class CarRaceGame {
         }
         visual.mesh.applyDamage(this.localPred.health / 100);
       } else {
-        const traffic = this.isOfflineFreeRoam
-          ? this.offlineTraffic.find((t) => t.id === id)
-          : undefined;
+        const traffic = this.isOfflineFreeRoam ? this.getTrafficCar(id) : undefined;
         if (traffic) {
           visual.mesh.applyDamage(traffic.health / 100);
         }
@@ -1672,7 +1646,12 @@ export class CarRaceGame {
       Math.abs(localVisual.renderSpeed) / this.physicsCfg.maxSpeed
     );
 
-    const baseFov = this.cameraMode === 'overhead' ? 54 : 60;
+    const baseFov =
+      this.cameraMode === 'overhead'
+        ? 54
+        : this.isPortrait
+          ? 72
+          : 60;
     const targetFov = baseFov + speedRatio * 10 + (isBoosting ? 7 : 0);
     if (Math.abs(this.camera.fov - targetFov) > 0.1) {
       this.camera.fov = lerp(this.camera.fov, targetFov, 1 - Math.exp(-7 * dt));
@@ -1749,11 +1728,14 @@ export class CarRaceGame {
         this.camTarget.lerp(desiredTarget, followAlpha);
       }
     } else {
-      // 'chase'
-      const camDist = 98 + speedRatio * 14 + (isBoosting ? 8 : 0);
+      // 'chase' (elevated & slightly tighter in portrait so the road fills vertical screen)
+      const camDist =
+        (this.isPortrait ? 88 : 98) + speedRatio * 14 + (isBoosting ? 8 : 0);
       const camHeight =
-        46 + speedRatio * 4 + Math.sin(this.orbitPitch) * 62;
-      const lookAhead = 72 + speedRatio * 14;
+        (this.isPortrait ? 56 : 46) +
+        speedRatio * 4 +
+        Math.sin(this.orbitPitch) * 62;
+      const lookAhead = (this.isPortrait ? 82 : 72) + speedRatio * 14;
 
       desiredPos.set(
         localVisual.renderX - fx * camDist,
@@ -1836,6 +1818,42 @@ export class CarRaceGame {
       ? Math.round(this.localPred.driftCharge)
       : Math.round(local?.driftCharge ?? 0);
 
+    const radarBlips: RadarBlip[] = [];
+    if (this.isOfflineFreeRoam) {
+      const range = 480;
+      const cosA = Math.cos(-this.localPred.angle - Math.PI / 2);
+      const sinA = Math.sin(-this.localPred.angle - Math.PI / 2);
+      const pushBlip = (wx: number, wz: number, kind: RadarBlip['kind']) => {
+        const rx = wx - this.localPred.x;
+        const rz = wz - this.localPred.y;
+        const dist = Math.hypot(rx, rz);
+        if (dist > range) return;
+        const lx = (rx * cosA - rz * sinA) / range;
+        const lz = (rx * sinA + rz * cosA) / range;
+        radarBlips.push({
+          dx: Number(lx.toFixed(2)),
+          dz: Number(lz.toFixed(2)),
+          kind
+        });
+      };
+      for (const u of this.policeAI.units) {
+        if (!u.isWrecked) pushBlip(u.x, u.y, 'police');
+      }
+      for (const st of this.policeAI.spikeStrips) {
+        if (!st.triggered) pushBlip(st.x, st.z, 'spike');
+      }
+      if (this.trafficManager) {
+        for (const t of this.trafficManager.vehicles) {
+          if (!t.isWrecked) pushBlip(t.x, t.y, 'traffic');
+        }
+      }
+    }
+
+    const activeBanner = this.wantedSystem.getActiveViolationBanner();
+    const scoreBreakdown = this.isOfflineFreeRoam
+      ? this.chaseScore.getBreakdown()
+      : undefined;
+
     const hud: CarRaceHudState = {
       lap: this.isOfflineFreeRoam ? this.offlineLap : (local?.lap ?? 1),
       totalLaps: this.totalLaps,
@@ -1855,10 +1873,26 @@ export class CarRaceGame {
       escActive: this.localPred.escActive,
       health: Math.round(this.localPred.health),
       isWrecked: this.localPred.isWrecked,
-      carName: CAR_SPECS[this.carId].name
+      carName: CAR_SPECS[this.carId].name,
+      wantedStars: this.wantedSystem.getStars(),
+      lastViolation: activeBanner
+        ? {
+            id: activeBanner.id,
+            title: activeBanner.title,
+            stars: activeBanner.stars
+          }
+        : null,
+      evadeProgress: Math.round(this.evadeProgress * 100),
+      bustProgress: Math.round(this.bustProgress * 100),
+      isBusted: this.isBusted,
+      radioChatter: this.radioChatter,
+      policeCount: this.policeAI.units.filter((u) => !u.isWrecked).length,
+      chaseScore: scoreBreakdown,
+      radarBlips,
+      playerAngle: this.localPred.angle
     };
 
-    const sig = `${hud.lap}|${hud.totalLaps}|${hud.position}|${hud.totalRacers}|${hud.speed}|${hud.gear}|${hud.boostFuel}|${hud.phase}|${hud.countdown}|${hud.isDrifting ? 1 : 0}|${hud.driftCharge}|${hud.cameraMode}|${hud.absActive ? 1 : 0}|${hud.tcsActive ? 1 : 0}|${hud.escActive ? 1 : 0}|${hud.health}|${hud.isWrecked ? 1 : 0}`;
+    const sig = `${hud.lap}|${hud.totalLaps}|${hud.position}|${hud.totalRacers}|${hud.speed}|${hud.gear}|${hud.boostFuel}|${hud.phase}|${hud.countdown}|${hud.isDrifting ? 1 : 0}|${hud.driftCharge}|${hud.cameraMode}|${hud.absActive ? 1 : 0}|${hud.tcsActive ? 1 : 0}|${hud.escActive ? 1 : 0}|${hud.health}|${hud.isWrecked ? 1 : 0}|${hud.wantedStars}|${hud.lastViolation?.id ?? 0}|${hud.evadeProgress}|${hud.bustProgress}|${hud.isBusted ? 1 : 0}|${hud.radioChatter ?? ''}|${hud.policeCount}|${scoreBreakdown?.totalScore ?? 0}|${radarBlips.length}`;
     if (!force && sig === this.lastHudSignature) {
       return;
     }
@@ -1875,6 +1909,19 @@ export class CarRaceGame {
     const deltaMs = now - this.lastFrameTime;
     this.lastFrameTime = now;
     const rawDt = Math.min(Math.max(deltaMs, 0), 50) / 1000;
+
+    // Auto-downscale graphics quality if FPS stays below 40 for 3.5s
+    if (rawDt > 0.025 && this.settings.graphicsQuality !== 'low') {
+      this.lowFpsTimer += rawDt;
+      if (this.lowFpsTimer >= 3.5) {
+        this.lowFpsTimer = 0;
+        const nextQ =
+          this.settings.graphicsQuality === 'high' ? 'medium' : 'low';
+        this.updateSettings({ graphicsQuality: nextQ });
+      }
+    } else {
+      this.lowFpsTimer = Math.max(0, this.lowFpsTimer - rawDt * 0.5);
+    }
 
     let timeScale = 1.0;
     if (this.slowMoTimer > 0) {
@@ -1894,6 +1941,92 @@ export class CarRaceGame {
         this.maybeSendInput(now, input);
       }
       this.stepLocalPrediction(input, dt);
+      if (this.isOfflineFreeRoam && !this.isBusted) {
+        if (!this.localPred.isWrecked) {
+          this.wantedSystem.update(
+            dt,
+            {
+              x: this.localPred.x,
+              y: this.localPred.y,
+              angle: this.localPred.angle,
+              kmh: speedToKmh(this.localPred.speed, 'car-race'),
+              isDrifting: this.localPred.isDrifting,
+              onTrack: this.isOnTrack(this.localPred.x, this.localPred.y)
+            },
+            this.track,
+            this.mapId,
+            this.trackAssets.trafficLights
+          );
+        }
+
+        const stars = this.wantedSystem.getStars();
+        const policeOut = this.policeAI.update(
+          dt,
+          stars,
+          this.elapsedTime,
+          {
+            x: this.localPred.x,
+            y: this.localPred.y,
+            vx: this.localPred.vx,
+            vy: this.localPred.vy,
+            angle: this.localPred.angle,
+            speed: this.localPred.speed,
+            kmh: speedToKmh(this.localPred.speed, 'car-race'),
+            health: this.localPred.health,
+            isWrecked: this.localPred.isWrecked
+          },
+          (f) => this.soundEngine.playImpact(f),
+          (x, z) => this.particles.emitSparks(x, 6, z, 12)
+        );
+        this.evadeProgress = policeOut.evadeProgress;
+        this.bustProgress = policeOut.bustProgress;
+        this.isBusted = policeOut.isBusted;
+        this.radioChatter = policeOut.radioChatter;
+        this.soundEngine.setSiren(stars > 0 && !this.isBusted);
+
+        this.chaseScore.update(
+          dt,
+          {
+            x: this.localPred.x,
+            y: this.localPred.y,
+            kmh: speedToKmh(this.localPred.speed, 'car-race'),
+            isDrifting: this.localPred.isDrifting
+          },
+          this.trafficManager?.vehicles ?? [],
+          policeOut.policeDamagedDelta
+        );
+
+        if (policeOut.hitSpikeStrip) {
+          this.spikeSlowTimer = 4.5;
+          this.localPred.health = Math.max(0, this.localPred.health - 18);
+          this.localPred.speed *= 0.52;
+          this.localPred.vx *= 0.52;
+          this.localPred.vy *= 0.52;
+          this.physicsEngine.setPositionVelocity(
+            this.localPred.x,
+            this.localPred.y,
+            this.localPred.vx,
+            this.localPred.vy,
+            this.localPred.angle
+          );
+        }
+        if (this.spikeSlowTimer > 0) {
+          this.spikeSlowTimer = Math.max(0, this.spikeSlowTimer - dt);
+          this.localPred.speed *= 1 - 0.5 * dt;
+          this.localPred.vx *= 1 - 0.5 * dt;
+          this.localPred.vy *= 1 - 0.5 * dt;
+          if (Math.random() < 0.4) {
+            this.particles.emitSmoke(this.localPred.x, 2.5, this.localPred.y, true);
+          }
+        }
+        if (policeOut.evaded) {
+          this.wantedSystem.reset();
+          this.soundEngine.setSiren(false);
+          if (this.mode === 'police-chase') {
+            this.chaseScore.addPoliceDamage(180);
+          }
+        }
+      }
     } else {
       this.snapLocalToServer();
     }
@@ -1960,6 +2093,7 @@ export class CarRaceGame {
     this.resizeObserver.disconnect();
     this.inputManager.dispose();
     this.soundEngine.dispose();
+    this.policeAI.clearAll();
     window.removeEventListener('pointerdown', this.handleAudioUnlock);
     window.removeEventListener('keydown', this.handleAudioUnlock);
 

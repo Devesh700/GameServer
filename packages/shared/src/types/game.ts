@@ -1,6 +1,6 @@
 export type GameSlug = 'car-race' | 'motor-race';
 
-export type GameMode = 'circuit' | 'sprint' | 'time-trial' | 'free-roam';
+export type GameMode = 'circuit' | 'sprint' | 'time-trial' | 'free-roam' | 'police-chase';
 
 export type MapId = 'coastal-highway' | 'alpine-pass' | 'city-circuit';
 
@@ -69,6 +69,12 @@ export const MODE_CATALOG: ModeCatalogItem[] = [
     name: 'Free Roam (Offline)',
     laps: 0,
     description: 'Roam freely offline with AI traffic — no server connection required.'
+  },
+  {
+    id: 'police-chase',
+    name: 'Police Chase (Offline)',
+    laps: 0,
+    description: 'Endless offline police pursuit with score multipliers, radar, and escape challenges.'
   }
 ];
 

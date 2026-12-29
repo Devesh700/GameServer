@@ -11,6 +11,10 @@ export class SoundEngine {
   private tireFilter: BiquadFilterNode | null = null;
   private noiseBuffer: AudioBuffer | null = null;
 
+  private sirenOsc: OscillatorNode | null = null;
+  private sirenGain: GainNode | null = null;
+  private sirenActive = false;
+
   private muted = false;
   private initialized = false;
   private disposed = false;
@@ -91,6 +95,19 @@ export class SoundEngine {
 
       this.tireFilter = tFilter;
       this.tireGain = tGain;
+
+      // Police siren oscillator
+      const sOsc = ctx.createOscillator();
+      sOsc.type = 'triangle';
+      sOsc.frequency.value = 660;
+      const sGain = ctx.createGain();
+      sGain.gain.value = 0;
+      sOsc.connect(sGain);
+      sGain.connect(master);
+      sOsc.start();
+      this.sirenOsc = sOsc;
+      this.sirenGain = sGain;
+
       this.initialized = true;
     } catch {
       // Ignore Web Audio errors on restricted devices
@@ -153,6 +170,20 @@ export class SoundEngine {
       this.tireGain.gain.setTargetAtTime(screech * 0.14, now, 0.04);
       this.tireFilter.frequency.setTargetAtTime(1100 + screech * 700, now, 0.05);
     }
+
+    if (this.sirenOsc && this.sirenGain) {
+      if (this.sirenActive && !wrecked) {
+        const wail = 660 + Math.sin(now * 5.2) * 190;
+        this.sirenOsc.frequency.setTargetAtTime(wail, now, 0.03);
+        this.sirenGain.gain.setTargetAtTime(0.055, now, 0.06);
+      } else {
+        this.sirenGain.gain.setTargetAtTime(0, now, 0.08);
+      }
+    }
+  }
+
+  setSiren(active: boolean): void {
+    this.sirenActive = active;
   }
 
   playImpact(forceNorm: number): void {
@@ -200,6 +231,7 @@ export class SoundEngine {
     try {
       this.engineOsc?.stop();
       this.engineSubOsc?.stop();
+      this.sirenOsc?.stop();
       void this.ctx?.close();
     } catch {
       // Ignore audio teardown errors

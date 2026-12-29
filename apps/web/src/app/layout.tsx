@@ -1,5 +1,14 @@
-import type { Metadata } from 'next';
+import type { Metadata, Viewport } from 'next';
 import './globals.css';
+
+export const viewport: Viewport = {
+  width: 'device-width',
+  initialScale: 1,
+  maximumScale: 1,
+  userScalable: false,
+  viewportFit: 'cover',
+  themeColor: '#05070e'
+};
 
 const siteUrl =
   process.env.NEXT_PUBLIC_SITE_URL?.replace(/\/$/, '') || 'https://gamehub.gg';
@@ -40,6 +49,12 @@ export const metadata: Metadata = {
   authors: [{ name: 'GameHub' }],
   creator: 'GameHub',
   publisher: 'GameHub',
+  manifest: '/manifest.json',
+  appleWebApp: {
+    capable: true,
+    statusBarStyle: 'black-translucent',
+    title: 'GameHub'
+  },
   alternates: {
     canonical: '/'
   },
