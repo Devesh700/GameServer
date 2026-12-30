@@ -2,7 +2,7 @@ export type GameSlug = 'car-race' | 'motor-race';
 
 export type GameMode = 'circuit' | 'sprint' | 'time-trial' | 'free-roam' | 'police-chase';
 
-export type MapId = 'coastal-highway' | 'alpine-pass' | 'city-circuit';
+export type MapId = 'coastal-highway' | 'alpine-pass' | 'city-circuit' | 'metro-open-world';
 
 export type RoomPhase = 'waiting' | 'countdown' | 'racing' | 'finished';
 
@@ -40,6 +40,13 @@ export const MAP_CATALOG: MapCatalogItem[] = [
     id: 'city-circuit',
     name: 'Metro Grand Prix',
     subtitle: 'Street 90s & Fast Chicane',
+    environment: 'city',
+    difficulty: 'Medium'
+  },
+  {
+    id: 'metro-open-world',
+    name: 'Los Metro Open World',
+    subtitle: '4800m Multi-District Free Roam',
     environment: 'city',
     difficulty: 'Medium'
   }

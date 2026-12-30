@@ -198,6 +198,27 @@ export class ParticleSystem3D {
     }
   }
 
+  emitRainSpray(x: number, y: number, z: number, vx: number, vz: number): void {
+    for (let i = 0; i < 2; i++) {
+      this.spawn({
+        x: x + (Math.random() - 0.5) * 5,
+        y,
+        z: z + (Math.random() - 0.5) * 5,
+        vx: vx * 0.25 + (Math.random() - 0.5) * 18,
+        vy: 10 + Math.random() * 14,
+        vz: vz * 0.25 + (Math.random() - 0.5) * 18,
+        life: 0,
+        maxLife: 0.28 + Math.random() * 0.14,
+        gravity: 55,
+        startSize: 4.5,
+        endSize: 13.5,
+        r: 0.68,
+        g: 0.78,
+        b: 0.9
+      });
+    }
+  }
+
   emitSkidMark(x: number, z: number, angle: number): void {
     this.skidDummy.position.set(x, 0.082, z);
     this.skidDummy.rotation.set(-Math.PI / 2, 0, -angle);

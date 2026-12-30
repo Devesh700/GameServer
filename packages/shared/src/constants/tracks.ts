@@ -168,10 +168,63 @@ const CITY_CIRCUIT: TrackConfig = {
   ]
 };
 
+const METRO_OPEN_WORLD: TrackConfig = {
+  gameSlug: 'car-race',
+  mapId: 'metro-open-world',
+  name: 'Los Metro Open World',
+  worldWidth: 4800,
+  worldHeight: 4800,
+  roadWidth: 210,
+  waypoints: [
+    { x: 650, y: 520 },
+    { x: 2400, y: 520 },
+    { x: 3950, y: 560 },
+    { x: 4280, y: 1200 },
+    { x: 4260, y: 2400 },
+    { x: 3820, y: 2820 },
+    { x: 3150, y: 2400 },
+    { x: 2400, y: 2400 },
+    { x: 2400, y: 3450 },
+    { x: 3650, y: 3900 },
+    { x: 4180, y: 4220 },
+    { x: 2600, y: 4280 },
+    { x: 1200, y: 4200 },
+    { x: 620, y: 3600 },
+    { x: 620, y: 2400 },
+    { x: 1350, y: 1850 },
+    { x: 650, y: 1250 }
+  ],
+  checkpoints: [
+    { id: 0, x: 1500, y: 520, width: 60, height: 220 },
+    { id: 1, x: 4260, y: 1800, width: 220, height: 60 },
+    { id: 2, x: 2400, y: 2400, width: 220, height: 220 },
+    { id: 3, x: 3650, y: 3900, width: 220, height: 220 },
+    { id: 4, x: 1200, y: 4200, width: 60, height: 220 },
+    { id: 5, x: 620, y: 2400, width: 220, height: 60 }
+  ],
+  boostPads: [
+    { x: 1900, y: 520, radius: 42 },
+    { x: 4260, y: 2050, radius: 42 },
+    { x: 2400, y: 2950, radius: 42 },
+    { x: 3300, y: 4260, radius: 42 },
+    { x: 620, y: 2900, radius: 42 },
+    { x: 980, y: 1540, radius: 42 }
+  ],
+  spawnPoints: [
+    { x: 1180, y: 480, angle: 0 },
+    { x: 1180, y: 560, angle: 0 },
+    { x: 1080, y: 480, angle: 0 },
+    { x: 1080, y: 560, angle: 0 },
+    { x: 980, y: 480, angle: 0 },
+    { x: 980, y: 560, angle: 0 }
+  ]
+};
+
 export const MAPS: Record<MapId, TrackConfig> = {
   'coastal-highway': COASTAL_HIGHWAY,
   'alpine-pass': ALPINE_PASS,
-  'city-circuit': CITY_CIRCUIT
+  'city-circuit': CITY_CIRCUIT,
+  'metro-open-world': METRO_OPEN_WORLD
 };
 
 export function getTrackConfig(mapId?: MapId, gameSlug: GameSlug = 'car-race'): TrackConfig {

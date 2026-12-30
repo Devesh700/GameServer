@@ -179,13 +179,15 @@ export function TouchControls({
   return (
     <div
       style={{
-        paddingBottom: 'max(1rem, env(safe-area-inset-bottom))',
+        paddingBottom: isPortrait
+          ? 'max(1rem, env(safe-area-inset-bottom))'
+          : 'max(0.55rem, env(safe-area-inset-bottom))',
         paddingLeft: 'max(0.75rem, env(safe-area-inset-left))',
         paddingRight: 'max(0.75rem, env(safe-area-inset-right))'
       }}
-      className={`pointer-events-none fixed inset-x-0 bottom-0 z-30 items-end justify-between pt-2 sm:p-6 ${
-        shouldShow ? 'flex' : 'hidden'
-      }`}
+      className={`pointer-events-none fixed inset-x-0 bottom-0 z-30 items-end justify-between pt-1 ${
+        isPortrait ? 'sm:p-6' : 'sm:px-5 sm:pb-3'
+      } ${shouldShow ? 'flex' : 'hidden'}`}
     >
       {/* Bottom-Left: Steering Wheel (or Gyro) + Boost, Handbrake, Camera (all >= 48px) */}
       <div className="pointer-events-auto flex select-none flex-col items-start gap-2.5 touch-none">
@@ -309,7 +311,9 @@ export function TouchControls({
               aria-valuemin={-1}
               aria-valuemax={1}
               aria-valuenow={0}
-              className="relative flex h-28 w-28 items-center justify-center rounded-full border-2 border-cyan-400/50 bg-slate-950/80 shadow-[0_0_24px_rgba(6,182,212,0.2)] backdrop-blur-md transition-transform duration-75 sm:h-32 sm:w-32"
+              className={`relative flex items-center justify-center rounded-full border-2 border-cyan-400/50 bg-slate-950/80 shadow-[0_0_24px_rgba(6,182,212,0.2)] backdrop-blur-md transition-transform duration-75 ${
+                isPortrait ? 'h-28 w-28 sm:h-32 sm:w-32' : 'h-24 w-24 sm:h-28 sm:w-28'
+              }`}
             >
               <div className="pointer-events-none absolute inset-2 rounded-full border-2 border-slate-700/80" />
               <div className="pointer-events-none absolute h-1.5 w-20 rounded-full bg-slate-700/80" />

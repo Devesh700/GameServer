@@ -326,11 +326,13 @@ export class VehiclePhysicsEngine {
     const slipGripDrop = 1 / (1 + Math.pow(Math.abs(this.slipAngleRad) * 2.1, 2) * 0.45);
     const effectiveGrip = this.spec.gripScale * surfaceMult * slipGripDrop;
 
-    // 4. Drift & Mini-Turbo
+    // 4. Drift & Mini-Turbo (only charges under throttle; never spikes speed while braking)
     const wantsDrift =
       Boolean(input.drift) || (input.brake && Math.abs(this.steerSmoothed) > 0.16);
     const canDrift =
       wantsDrift &&
+      input.throttle &&
+      !input.brake &&
       forwardSpeed >= maxSpeed * 0.34 &&
       (Math.abs(this.steerSmoothed) > 0.14 || this.isDrifting);
 
@@ -339,12 +341,8 @@ export class VehiclePhysicsEngine {
       this.driftCharge = Math.min(100, this.driftCharge + 55 * dt);
       this.boostFuel = Math.min(100, this.boostFuel + cfg.driftNitroGainPerSec * dt);
     } else if (this.isDrifting) {
-      if (this.driftCharge >= cfg.miniTurboThreshold) {
-        this.miniTurboRemaining = 0.9;
-        forwardSpeed = Math.max(
-          forwardSpeed,
-          maxSpeed * cfg.miniTurboBoostMultiplier
-        );
+      if (input.throttle && !input.brake && this.driftCharge >= cfg.miniTurboThreshold) {
+        this.miniTurboRemaining = 0.75;
       }
       this.isDrifting = false;
       this.driftCharge = 0;
@@ -364,15 +362,14 @@ export class VehiclePhysicsEngine {
 
     const boostMult = Math.max(
       isBoosting ? cfg.boostMultiplier : 1,
-      this.miniTurboRemaining > 0 ? cfg.miniTurboBoostMultiplier : 1
+      this.miniTurboRemaining > 0 && input.throttle ? cfg.miniTurboBoostMultiplier : 1
     );
     const driftSpeedMult =
       this.isDrifting && boostMult === 1 ? cfg.driftSpeedRetention : 1;
+    // Off-road slows max speed to offTrackMultiplier (never stops the vehicle)
+    const offRoadSpeedFactor = this.onTrack ? 1 : Math.max(0.55, cfg.offTrackMultiplier);
     const effectiveMaxSpeed =
-      maxSpeed *
-      (this.onTrack ? 1 : cfg.offTrackMultiplier) *
-      boostMult *
-      driftSpeedMult;
+      maxSpeed * offRoadSpeedFactor * boostMult * driftSpeedMult;
 
     // 6. Longitudinal forces: engine torque, TCS, ABS braking, aero drag, rolling resistance
     this.tcsActive = false;
@@ -421,10 +418,14 @@ export class VehiclePhysicsEngine {
         : 0;
 
     forwardSpeed += (driveForce - aeroDrag - rolling) * dt;
-    forwardSpeed = Math.max(
-      -cfg.reverseMaxSpeed,
-      Math.min(effectiveMaxSpeed, forwardSpeed)
-    );
+    // Smoothly cap to effectiveMaxSpeed (gradual drag off-road instead of abrupt stop)
+    if (forwardSpeed > effectiveMaxSpeed) {
+      forwardSpeed = Math.max(
+        effectiveMaxSpeed,
+        forwardSpeed - cfg.friction * 1.4 * dt
+      );
+    }
+    forwardSpeed = Math.max(-cfg.reverseMaxSpeed, forwardSpeed);
 
     if (!input.throttle && !input.brake && Math.abs(forwardSpeed) < 3) {
       forwardSpeed = 0;

@@ -1,4 +1,9 @@
 import * as THREE from 'three';
+import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
+import { Reflector } from 'three/examples/jsm/objects/Reflector.js';
 import type { Room } from 'colyseus.js';
 import {
   getGear,
@@ -336,7 +341,7 @@ export class CarRaceGame {
   private readonly scene: THREE.Scene;
   private readonly camera: THREE.PerspectiveCamera;
   private readonly renderer: THREE.WebGLRenderer;
-  private readonly envRT: THREE.WebGLRenderTarget;
+  private envRT: THREE.WebGLRenderTarget;
   private readonly sunLight: THREE.DirectionalLight;
   private readonly hemiLight: THREE.HemisphereLight;
   private readonly skyDome: THREE.Mesh;
@@ -347,6 +352,10 @@ export class CarRaceGame {
   };
   private readonly trackAssets: Track3DAssets;
   private readonly particles: ParticleSystem3D;
+  private readonly composer: EffectComposer;
+  private readonly bloomPass: UnrealBloomPass;
+  private useBloom = true;
+  private planarReflector: Reflector | null = null;
   private readonly boostPads: BoostPadVisual[];
   private readonly speedLines: THREE.LineSegments;
   private readonly speedLinesMat: THREE.LineBasicMaterial;
@@ -608,6 +617,43 @@ export class CarRaceGame {
 
     this.resizeObserver = new ResizeObserver(() => this.handleResize());
     this.resizeObserver.observe(this.container);
+
+    // HDR Bloom Post-Processing Pipeline (Medium/High quality)
+    this.composer = new EffectComposer(this.renderer);
+    this.composer.addPass(new RenderPass(this.scene, this.camera));
+    this.bloomPass = new UnrealBloomPass(
+      new THREE.Vector2(width, height),
+      0.34,
+      0.42,
+      0.86
+    );
+    this.composer.addPass(this.bloomPass);
+    this.composer.addPass(new OutputPass());
+
+    // Planar Reflection Plane (High quality wet/coastal roads)
+    if (
+      this.mapId === 'coastal-highway' ||
+      this.mapId === 'metro-open-world' ||
+      this.weather === 'rain'
+    ) {
+      this.planarReflector = new Reflector(
+        new THREE.PlaneGeometry(this.track.worldWidth, this.track.worldHeight),
+        {
+          clipBias: 0.003,
+          textureWidth: Math.floor(width * 0.5),
+          textureHeight: Math.floor(height * 0.5),
+          color: 0x334155
+        }
+      );
+      this.planarReflector.rotation.x = -Math.PI / 2;
+      this.planarReflector.position.set(
+        this.track.worldWidth / 2,
+        0.025,
+        this.track.worldHeight / 2
+      );
+      this.scene.add(this.planarReflector);
+    }
+
     this.applyGraphicsQuality();
 
     // Expose camera & settings controls to React HUD
@@ -696,17 +742,27 @@ export class CarRaceGame {
     this.sunLight.color.setHex(atm.sunColor);
     this.sunLight.intensity = atm.sunIntensity;
 
+    const prevEnvRT = this.envRT;
+    this.envRT = generateEnvironmentMap(this.renderer, atm);
+    this.scene.environment = this.envRT.texture;
+    prevEnvRT.dispose();
+
     const isRain = weather === 'rain';
     this.rainLines.visible = isRain;
-    this.trackAssets.asphaltMat.roughness = isRain ? 0.22 : 0.68;
-    this.trackAssets.asphaltMat.metalness = isRain ? 0.28 : 0.14;
-    this.trackAssets.asphaltMat.clearcoat = isRain ? 0.92 : 0.08;
-    this.trackAssets.asphaltMat.envMapIntensity = isRain ? 1.55 : 0.85;
+    this.trackAssets.asphaltMat.roughness = isRain ? 0.18 : 0.68;
+    this.trackAssets.asphaltMat.metalness = isRain ? 0.32 : 0.14;
+    this.trackAssets.asphaltMat.clearcoat = isRain ? 0.96 : 0.08;
+    this.trackAssets.asphaltMat.envMapIntensity = isRain ? 1.75 : 0.85;
     this.trackAssets.streetLampMat.emissiveIntensity = atm.lampIntensity;
     if (this.trackAssets.waterMat) {
       this.trackAssets.waterMat.color.setHex(
         weather === 'day' ? 0x0e5a8a : 0x0f2d44
       );
+    }
+    if (this.planarReflector) {
+      this.planarReflector.visible =
+        this.settings.graphicsQuality === 'high' &&
+        (isRain || this.mapId === 'coastal-highway' || this.mapId === 'metro-open-world');
     }
     this.emitHud(true);
   }
@@ -771,6 +827,14 @@ export class CarRaceGame {
     }
 
     this.policeAI.setQualityCap(q === 'low' ? 5 : q === 'medium' ? 8 : 10);
+    this.useBloom = q !== 'low';
+    if (this.planarReflector) {
+      this.planarReflector.visible =
+        q === 'high' &&
+        (this.weather === 'rain' ||
+          this.mapId === 'coastal-highway' ||
+          this.mapId === 'metro-open-world');
+    }
 
     // Reduce visible traffic density on low quality
     if (this.trafficManager) {
@@ -920,6 +984,8 @@ export class CarRaceGame {
     this.camera.aspect = width / height;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(width, height);
+    this.composer.setSize(width, height);
+    this.bloomPass.setSize(width, height);
   }
 
   private bindRoomEvents(): void {
@@ -1707,12 +1773,19 @@ export class CarRaceGame {
       Math.abs(localVisual.renderSpeed) / this.physicsCfg.maxSpeed
     );
 
+    const isMobileLandscape =
+      !this.isPortrait &&
+      typeof window !== 'undefined' &&
+      (window.matchMedia('(pointer: coarse)').matches || window.innerWidth < 1024);
+
     const baseFov =
       this.cameraMode === 'overhead'
         ? 54
         : this.isPortrait
           ? 72
-          : 60;
+          : isMobileLandscape
+            ? 64
+            : 60;
     const targetFov = baseFov + speedRatio * 10 + (isBoosting ? 7 : 0);
     if (Math.abs(this.camera.fov - targetFov) > 0.1) {
       this.camera.fov = lerp(this.camera.fov, targetFov, 1 - Math.exp(-7 * dt));
@@ -2147,6 +2220,18 @@ export class CarRaceGame {
     }
 
     this.trackAssets.updateTrafficLights(this.elapsedTime);
+    this.trackAssets.updateEnvironment(this.elapsedTime);
+    if (this.weather === 'rain' && Math.abs(this.localPred.speed) > 130) {
+      const fx = Math.cos(this.localPred.angle);
+      const fz = Math.sin(this.localPred.angle);
+      this.particles.emitRainSpray(
+        this.localPred.x - fx * 15,
+        2.2,
+        this.localPred.y - fz * 15,
+        -this.localPred.vx,
+        -this.localPred.vy
+      );
+    }
     if (this.rainLines.visible) {
       const posAttr = this.rainLines.geometry.getAttribute(
         'position'
@@ -2170,7 +2255,11 @@ export class CarRaceGame {
     this.updateCameraAndShadows(dt);
     this.emitHud(false, now);
 
-    this.renderer.render(this.scene, this.camera);
+    if (this.useBloom) {
+      this.composer.render();
+    } else {
+      this.renderer.render(this.scene, this.camera);
+    }
   };
 
   destroy(): void {
@@ -2213,6 +2302,13 @@ export class CarRaceGame {
 
     this.particles.dispose();
     this.trackAssets.dispose();
+    if (this.planarReflector) {
+      this.scene.remove(this.planarReflector);
+      this.planarReflector.geometry.dispose();
+      this.planarReflector.dispose();
+      this.planarReflector = null;
+    }
+    this.composer.dispose();
     this.envRT.dispose();
     this.skyDome.geometry.dispose();
     (this.skyDome.material as THREE.Material).dispose();

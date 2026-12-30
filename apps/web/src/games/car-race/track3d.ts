@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import type { TrackConfig, Vec2 } from '@gamehub/shared';
 import type { WeatherMode } from './types';
 
-export type CarRaceMapId = 'coastal-highway' | 'alpine-pass' | 'city-circuit';
+export type CarRaceMapId = 'coastal-highway' | 'alpine-pass' | 'city-circuit' | 'metro-open-world';
 
 export interface MapAtmosphere {
   skyTop: THREE.Color;
@@ -44,13 +44,17 @@ export interface Track3DAssets {
   streetLampMat: THREE.MeshStandardMaterial;
   trafficLights: TrafficLightNode[];
   updateTrafficLights: (elapsedSec: number) => void;
+  updateEnvironment: (elapsedSec: number) => void;
   dispose: () => void;
 }
 
 let cachedAsphaltAlbedo: THREE.CanvasTexture | null = null;
 let cachedAsphaltBump: THREE.CanvasTexture | null = null;
+let cachedAsphaltNormal: THREE.CanvasTexture | null = null;
 let cachedAsphaltRoughness: THREE.CanvasTexture | null = null;
 let cachedGrassAlbedo: THREE.CanvasTexture | null = null;
+let cachedFoliageAlpha: THREE.CanvasTexture | null = null;
+let cachedBuildingWindows: THREE.CanvasTexture | null = null;
 
 export function getMapAtmosphere(
   mapId: CarRaceMapId,
@@ -147,12 +151,14 @@ export function getMapAtmosphere(
 function getAsphaltTextures(): {
   map: THREE.CanvasTexture;
   bumpMap: THREE.CanvasTexture;
+  normalMap: THREE.CanvasTexture;
   roughnessMap: THREE.CanvasTexture;
 } {
-  if (cachedAsphaltAlbedo && cachedAsphaltBump && cachedAsphaltRoughness) {
+  if (cachedAsphaltAlbedo && cachedAsphaltBump && cachedAsphaltNormal && cachedAsphaltRoughness) {
     return {
       map: cachedAsphaltAlbedo,
       bumpMap: cachedAsphaltBump,
+      normalMap: cachedAsphaltNormal,
       roughnessMap: cachedAsphaltRoughness
     };
   }
@@ -225,10 +231,116 @@ function getAsphaltTextures(): {
   roughnessMap.wrapS = THREE.RepeatWrapping;
   roughnessMap.wrapT = THREE.RepeatWrapping;
 
+  // Tangent-space normal map derived from bump heights
+  const normalCanvas = document.createElement('canvas');
+  normalCanvas.width = 256;
+  normalCanvas.height = 256;
+  const nCtx = normalCanvas.getContext('2d');
+  if (nCtx && bCtx) {
+    const bData = bCtx.getImageData(0, 0, 256, 256).data;
+    const nImg = nCtx.createImageData(256, 256);
+    const strength = 2.2;
+    for (let y = 0; y < 256; y++) {
+      for (let x = 0; x < 256; x++) {
+        const xm = (x + 255) & 255;
+        const xp = (x + 1) & 255;
+        const ym = (y + 255) & 255;
+        const yp = (y + 1) & 255;
+        const hL = bData[(y * 256 + xm) * 4] / 255;
+        const hR = bData[(y * 256 + xp) * 4] / 255;
+        const hU = bData[(ym * 256 + x) * 4] / 255;
+        const hD = bData[(yp * 256 + x) * 4] / 255;
+        let nx = (hL - hR) * strength;
+        let ny = (hU - hD) * strength;
+        let nz = 1.0;
+        const invLen = 1 / Math.hypot(nx, ny, nz);
+        nx *= invLen;
+        ny *= invLen;
+        nz *= invLen;
+        const idx = (y * 256 + x) * 4;
+        nImg.data[idx] = Math.floor((nx * 0.5 + 0.5) * 255);
+        nImg.data[idx + 1] = Math.floor((ny * 0.5 + 0.5) * 255);
+        nImg.data[idx + 2] = Math.floor((nz * 0.5 + 0.5) * 255);
+        nImg.data[idx + 3] = 255;
+      }
+    }
+    nCtx.putImageData(nImg, 0, 0);
+  }
+  const normalMap = new THREE.CanvasTexture(normalCanvas);
+  normalMap.wrapS = THREE.RepeatWrapping;
+  normalMap.wrapT = THREE.RepeatWrapping;
+
   cachedAsphaltAlbedo = map;
   cachedAsphaltBump = bumpMap;
+  cachedAsphaltNormal = normalMap;
   cachedAsphaltRoughness = roughnessMap;
-  return { map, bumpMap, roughnessMap };
+  return { map, bumpMap, normalMap, roughnessMap };
+}
+
+function getFoliageAlphaMap(): THREE.CanvasTexture {
+  if (cachedFoliageAlpha) return cachedFoliageAlpha;
+  const size = 128;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    ctx.fillStyle = '#000000';
+    ctx.fillRect(0, 0, size, size);
+    ctx.fillStyle = '#ffffff';
+    let seed = 7717;
+    const rand = () => {
+      seed = (seed * 16807) % 2147483647;
+      return (seed - 1) / 2147483646;
+    };
+    for (let i = 0; i < 42; i++) {
+      const cx = 16 + rand() * (size - 32);
+      const cy = 12 + rand() * (size - 24);
+      const r = 10 + rand() * 16;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  cachedFoliageAlpha = tex;
+  return tex;
+}
+
+function getBuildingWindowTexture(): THREE.CanvasTexture {
+  if (cachedBuildingWindows) return cachedBuildingWindows;
+  const size = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    ctx.fillStyle = '#11161f';
+    ctx.fillRect(0, 0, size, size);
+    let seed = 5501;
+    const rand = () => {
+      seed = (seed * 16807) % 2147483647;
+      return (seed - 1) / 2147483646;
+    };
+    for (let row = 4; row < size - 8; row += 14) {
+      for (let col = 6; col < size - 10; col += 16) {
+        const lit = rand();
+        if (lit > 0.36) {
+          ctx.fillStyle = lit > 0.78 ? '#fde68a' : lit > 0.56 ? '#93c5fd' : '#cbd5e1';
+          ctx.fillRect(col, row, 9, 8);
+        } else {
+          ctx.fillStyle = '#1e293b';
+          ctx.fillRect(col, row, 9, 8);
+        }
+      }
+    }
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  cachedBuildingWindows = tex;
+  return tex;
 }
 
 function getGrassTexture(): THREE.CanvasTexture {
@@ -375,9 +487,13 @@ export function buildTrack3D(
   const {
     map: asphaltMap,
     bumpMap: asphaltBump,
+    normalMap: asphaltNormal,
     roughnessMap: asphaltRough
   } = getAsphaltTextures();
   const grassMap = getGrassTexture();
+  const foliageAlpha = getFoliageAlphaMap();
+  const isOpenWorld = mapId === 'metro-open-world' || worldWidth >= 4000;
+  const rainUniforms = { uTime: { value: 0 } };
 
   // 1. Base Ground Plane
   const groundColor =
@@ -441,7 +557,7 @@ export function buildTrack3D(
   // 3. Smooth CatmullRomCurve3 Spline Track with Multi-Channel Asphalt
   const curvePts = waypoints.map((wp) => new THREE.Vector3(wp.x, 0, wp.y));
   const curve = new THREE.CatmullRomCurve3(curvePts, true, 'centripetal', 0.5);
-  const splineSegments = 220;
+  const splineSegments = isOpenWorld ? 360 : 220;
 
   const gravelGeo = buildSplineRibbon(
     curve,
@@ -487,20 +603,53 @@ export function buildTrack3D(
     color: isRain ? 0xd4dce6 : 0xffffff,
     map: asphaltMap,
     bumpMap: asphaltBump,
-    bumpScale: 0.35,
+    bumpScale: 0.3,
+    normalMap: asphaltNormal,
+    normalScale: new THREE.Vector2(0.55, 0.55),
     roughnessMap: asphaltRough,
-    roughness: isRain ? 0.22 : 0.68,
-    metalness: isRain ? 0.28 : 0.14,
-    clearcoat: isRain ? 0.92 : 0.08,
-    clearcoatRoughness: isRain ? 0.12 : 0.6,
-    envMapIntensity: isRain ? 1.55 : 0.85
+    roughness: isRain ? 0.18 : 0.68,
+    metalness: isRain ? 0.32 : 0.14,
+    clearcoat: isRain ? 0.96 : 0.08,
+    clearcoatRoughness: isRain ? 0.08 : 0.6,
+    envMapIntensity: isRain ? 1.75 : 0.85
   });
+  if (isRain) {
+    asphaltMat.onBeforeCompile = (shader) => {
+      shader.uniforms.uTime = rainUniforms.uTime;
+      shader.vertexShader = shader.vertexShader
+        .replace(
+          '#include <common>',
+          `#include <common>\nvarying vec3 vWorldPosRain;`
+        )
+        .replace(
+          '#include <worldpos_vertex>',
+          `#include <worldpos_vertex>\nvWorldPosRain = (modelMatrix * vec4(transformed, 1.0)).xyz;`
+        );
+      shader.fragmentShader = shader.fragmentShader
+        .replace(
+          '#include <common>',
+          `#include <common>\nuniform float uTime;\nvarying vec3 vWorldPosRain;`
+        )
+        .replace(
+          '#include <roughnessmap_fragment>',
+          `#include <roughnessmap_fragment>
+          vec2 rCell = floor(vWorldPosRain.xz * 0.28);
+          vec2 rFrac = fract(vWorldPosRain.xz * 0.28) - 0.5;
+          float rHash = fract(sin(dot(rCell, vec2(127.1, 311.7))) * 43758.5453);
+          float rWave = fract(uTime * 1.85 + rHash);
+          float rDist = length(rFrac);
+          float rRing = smoothstep(0.06, 0.0, abs(rDist - rWave * 0.45)) * (1.0 - rWave);
+          float puddleMask = smoothstep(0.35, 0.72, sin(vWorldPosRain.x * 0.035) * cos(vWorldPosRain.z * 0.035) * 0.5 + 0.5);
+          roughnessFactor = mix(roughnessFactor, 0.06, puddleMask * 0.7 + rRing * 0.45);`
+        );
+    };
+  }
   const roadMesh = new THREE.Mesh(roadGeo, asphaltMat);
   roadMesh.receiveShadow = true;
   group.add(roadMesh);
 
   // Instanced Center Dashed Lane Markings
-  const dashCount = 96;
+  const dashCount = isOpenWorld ? 180 : 96;
   const dashInst = new THREE.InstancedMesh(
     new THREE.PlaneGeometry(18, 3.2),
     new THREE.MeshStandardMaterial({ color: 0xa6abb2, roughness: 0.82 }),
@@ -645,7 +794,7 @@ export function buildTrack3D(
     treeSeed = (treeSeed * 16807) % 2147483647;
     return (treeSeed - 1) / 2147483646;
   };
-  for (let i = 0; i < 160 && forestCoords.length < 56; i++) {
+  for (let i = 0; i < (isOpenWorld ? 420 : 160) && forestCoords.length < (isOpenWorld ? 140 : 56); i++) {
     const tx = 65 + tRand() * (worldWidth - 130);
     const tz = 65 + tRand() * (worldHeight - 130);
     if (!isNearRoad(tx, tz, waypoints, roadWidth * 0.88)) {
@@ -661,12 +810,24 @@ export function buildTrack3D(
     );
     const lowerCanopyInst = new THREE.InstancedMesh(
       new THREE.ConeGeometry(17, 30, 8),
-      new THREE.MeshStandardMaterial({ color: 0x1e3521, roughness: 0.88 }),
+      new THREE.MeshStandardMaterial({
+        color: 0x1e3521,
+        roughness: 0.88,
+        alphaMap: foliageAlpha,
+        alphaTest: 0.35,
+        side: THREE.DoubleSide
+      }),
       forestCoords.length
     );
     const upperCanopyInst = new THREE.InstancedMesh(
       new THREE.ConeGeometry(12, 24, 8),
-      new THREE.MeshStandardMaterial({ color: 0x264229, roughness: 0.86 }),
+      new THREE.MeshStandardMaterial({
+        color: 0x264229,
+        roughness: 0.86,
+        alphaMap: foliageAlpha,
+        alphaTest: 0.35,
+        side: THREE.DoubleSide
+      }),
       forestCoords.length
     );
 
@@ -700,7 +861,7 @@ export function buildTrack3D(
   });
 
   // Instanced roadside guardrail posts along spline
-  const railCount = 72;
+  const railCount = isOpenWorld ? 120 : 72;
   const railPostInst = new THREE.InstancedMesh(
     new THREE.BoxGeometry(2.2, 7.5, 2.2),
     new THREE.MeshStandardMaterial({ color: 0x64748b, metalness: 0.7, roughness: 0.35 }),
@@ -879,43 +1040,144 @@ export function buildTrack3D(
     snowInst.instanceMatrix.needsUpdate = true;
     group.add(peakInst, snowInst);
   } else {
-    // City Circuit: Glass Skyscrapers + 3 Intersections with Crosswalks & Traffic Lights
-    const buildingCount = 18;
-    const glassInst = new THREE.InstancedMesh(
-      new THREE.BoxGeometry(1, 1, 1),
-      new THREE.MeshPhysicalMaterial({
-        color: 0x2c3846,
-        metalness: 0.88,
+    // City Circuit & Los Metro Open World: Procedural Skyline + Signalized Intersections
+    const windowTex = getBuildingWindowTexture();
+    const isMetroOpen = mapId === 'metro-open-world';
+    const buildingMat = new THREE.MeshPhysicalMaterial({
+      color: 0x2c3846,
+      map: windowTex,
+      emissiveMap: windowTex,
+      emissive: new THREE.Color(0xdbeafe),
+      emissiveIntensity: weather === 'day' ? 0.15 : 0.85,
+      metalness: 0.78,
+      roughness: 0.18,
+      clearcoat: 0.75,
+      envMapIntensity: 1.4
+    });
+
+    if (isMetroOpen) {
+      // Coastal Ocean Strip along eastern shoreline
+      waterMat = new THREE.MeshPhysicalMaterial({
+        color: 0x0c344f,
         roughness: 0.12,
-        clearcoat: 0.8,
-        envMapIntensity: 1.4
-      }),
-      buildingCount
-    );
-    for (let i = 0; i < buildingCount; i++) {
-      const a = (i / buildingCount) * Math.PI * 2;
-      const dist = 1240 + (i % 3) * 190;
-      const bx = worldWidth / 2 + Math.cos(a) * dist;
-      const bz = worldHeight / 2 + Math.sin(a) * dist;
-      const bw = 95 + (i % 4) * 35;
-      const bd = 95 + ((i + 2) % 4) * 30;
-      const bh = 210 + (i % 5) * 95;
+        metalness: 0.25,
+        clearcoat: 0.95,
+        clearcoatRoughness: 0.08,
+        envMapIntensity: 1.6
+      });
+      const oceanMesh = new THREE.Mesh(
+        new THREE.PlaneGeometry(3200, worldHeight + 4800),
+        waterMat
+      );
+      oceanMesh.rotation.x = -Math.PI / 2;
+      oceanMesh.position.set(worldWidth + 1650, -0.5, worldHeight / 2);
+      group.add(oceanMesh);
 
-      dummy.position.set(bx, bh / 2, bz);
-      dummy.rotation.set(0, 0, 0);
-      dummy.scale.set(bw, bh, bd);
-      dummy.updateMatrix();
-      glassInst.setMatrixAt(i, dummy.matrix);
+      // Procedural city grid blocks placed outside road corridors
+      const blockCoords: Array<{ x: number; z: number; w: number; d: number; h: number }> = [];
+      let bSeed = 31337;
+      const bRand = () => {
+        bSeed = (bSeed * 16807) % 2147483647;
+        return (bSeed - 1) / 2147483646;
+      };
+      for (let gx = 320; gx < worldWidth - 320; gx += 340) {
+        for (let gz = 320; gz < worldHeight - 320; gz += 340) {
+          if (blockCoords.length >= 120) break;
+          if (!isNearRoad(gx, gz, waypoints, roadWidth * 1.15)) {
+            const distCenter = Math.hypot(gx - worldWidth * 0.5, gz - worldHeight * 0.5);
+            const isDowntown = distCenter < 1300;
+            blockCoords.push({
+              x: gx + (bRand() - 0.5) * 40,
+              z: gz + (bRand() - 0.5) * 40,
+              w: isDowntown ? 110 + bRand() * 65 : 85 + bRand() * 55,
+              d: isDowntown ? 110 + bRand() * 65 : 85 + bRand() * 55,
+              h: isDowntown ? 260 + bRand() * 290 : 85 + bRand() * 145
+            });
+          }
+        }
+      }
+      if (blockCoords.length > 0) {
+        const metroInst = new THREE.InstancedMesh(
+          new THREE.BoxGeometry(1, 1, 1),
+          buildingMat,
+          blockCoords.length
+        );
+        blockCoords.forEach((b, idx) => {
+          dummy.position.set(b.x, b.h / 2, b.z);
+          dummy.rotation.set(0, 0, 0);
+          dummy.scale.set(b.w, b.h, b.d);
+          dummy.updateMatrix();
+          metroInst.setMatrixAt(idx, dummy.matrix);
+        });
+        metroInst.instanceMatrix.needsUpdate = true;
+        group.add(metroInst);
+      }
+
+      // LOD Landmark Towers in Downtown Core
+      const landmarkSpots = [
+        { x: 2050, z: 1850, h: 640 },
+        { x: 2780, z: 1850, h: 560 },
+        { x: 1850, z: 2950, h: 510 }
+      ];
+      for (const lm of landmarkSpots) {
+        if (!isNearRoad(lm.x, lm.z, waypoints, roadWidth * 0.95)) {
+          const lod = new THREE.LOD();
+          const highGroup = new THREE.Group();
+          const base = new THREE.Mesh(new THREE.BoxGeometry(130, lm.h, 130), buildingMat);
+          base.position.y = lm.h / 2;
+          const spire = new THREE.Mesh(
+            new THREE.CylinderGeometry(3, 14, 95, 8),
+            new THREE.MeshStandardMaterial({
+              color: 0xe2e8f0,
+              emissive: 0xf43f5e,
+              emissiveIntensity: 1.8
+            })
+          );
+          spire.position.y = lm.h + 47;
+          highGroup.add(base, spire);
+          lod.addLevel(highGroup, 0);
+
+          const lowMesh = new THREE.Mesh(new THREE.BoxGeometry(130, lm.h, 130), buildingMat);
+          lowMesh.position.y = lm.h / 2;
+          lod.addLevel(lowMesh, 1800);
+          lod.position.set(lm.x, 0, lm.z);
+          group.add(lod);
+        }
+      }
+    } else {
+      const buildingCount = 18;
+      const glassInst = new THREE.InstancedMesh(
+        new THREE.BoxGeometry(1, 1, 1),
+        buildingMat,
+        buildingCount
+      );
+      for (let i = 0; i < buildingCount; i++) {
+        const a = (i / buildingCount) * Math.PI * 2;
+        const dist = 1240 + (i % 3) * 190;
+        const bx = worldWidth / 2 + Math.cos(a) * dist;
+        const bz = worldHeight / 2 + Math.sin(a) * dist;
+        const bw = 95 + (i % 4) * 35;
+        const bd = 95 + ((i + 2) % 4) * 30;
+        const bh = 210 + (i % 5) * 95;
+
+        dummy.position.set(bx, bh / 2, bz);
+        dummy.rotation.set(0, 0, 0);
+        dummy.scale.set(bw, bh, bd);
+        dummy.updateMatrix();
+        glassInst.setMatrixAt(i, dummy.matrix);
+      }
+      glassInst.instanceMatrix.needsUpdate = true;
+      group.add(glassInst);
     }
-    glassInst.instanceMatrix.needsUpdate = true;
-    group.add(glassInst);
 
-    // 3 Intersections with Zebra Crosswalks & Animated Traffic Lights
+    // Intersections with Zebra Crosswalks & Animated Traffic Lights
     const stripeMat = new THREE.MeshStandardMaterial({
       color: 0xe2e8f0,
       roughness: 0.78
     });
-    const intersectionTs = [0.22, 0.52, 0.8];
+    const intersectionTs = isMetroOpen
+      ? [0.14, 0.28, 0.44, 0.58, 0.74, 0.88]
+      : [0.22, 0.52, 0.8];
     intersectionTs.forEach((tVal, idx) => {
       const pt = curve.getPointAt(tVal);
       const tan = curve.getTangentAt(tVal);
@@ -1021,6 +1283,10 @@ export function buildTrack3D(
     }
   };
 
+  const updateEnvironment = (elapsedSec: number) => {
+    rainUniforms.uTime.value = elapsedSec;
+  };
+
   const dispose = () => {
     group.traverse((obj) => {
       if (obj instanceof THREE.Mesh) {
@@ -1043,6 +1309,7 @@ export function buildTrack3D(
     streetLampMat,
     trafficLights,
     updateTrafficLights,
+    updateEnvironment,
     dispose
   };
 }

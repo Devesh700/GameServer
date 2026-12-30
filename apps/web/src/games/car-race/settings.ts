@@ -1,6 +1,7 @@
 export type SteeringAssistLevel = 'low' | 'medium' | 'high';
 export type TouchSteeringMode = 'wheel' | 'gyro';
 export type GraphicsQuality = 'low' | 'medium' | 'high';
+export type OrientationMode = 'auto' | 'portrait' | 'landscape';
 
 export interface GameSettings {
   abs: boolean;
@@ -10,6 +11,7 @@ export interface GameSettings {
   steeringSensitivity: number; // 0.5 .. 1.5
   touchSteeringMode: TouchSteeringMode;
   graphicsQuality: GraphicsQuality;
+  orientationMode: OrientationMode;
 }
 
 const STORAGE_KEY = 'gamehub_car_settings_v1';
@@ -21,7 +23,8 @@ export const DEFAULT_GAME_SETTINGS: GameSettings = {
   steeringAssist: 'medium',
   steeringSensitivity: 1.0,
   touchSteeringMode: 'wheel',
-  graphicsQuality: 'high'
+  graphicsQuality: 'high',
+  orientationMode: 'auto'
 };
 
 export function loadGameSettings(): GameSettings {
@@ -54,7 +57,13 @@ export function loadGameSettings(): GameSettings {
         parsed.graphicsQuality === 'medium' ||
         parsed.graphicsQuality === 'high'
           ? parsed.graphicsQuality
-          : DEFAULT_GAME_SETTINGS.graphicsQuality
+          : DEFAULT_GAME_SETTINGS.graphicsQuality,
+      orientationMode:
+        parsed.orientationMode === 'auto' ||
+        parsed.orientationMode === 'portrait' ||
+        parsed.orientationMode === 'landscape'
+          ? parsed.orientationMode
+          : DEFAULT_GAME_SETTINGS.orientationMode
     };
   } catch {
     return { ...DEFAULT_GAME_SETTINGS };

@@ -46,6 +46,7 @@ import {
   saveGameSettings,
   type GameSettings,
   type GraphicsQuality,
+  type OrientationMode,
   type SteeringAssistLevel,
   type TouchSteeringMode
 } from '@/games/car-race/settings';
@@ -372,13 +373,21 @@ function GameRoomContent() {
         typeof orient.lock === 'function' &&
         window.matchMedia('(pointer: coarse)').matches
       ) {
-        orient.lock('portrait').catch(() => {});
+        const targetLock =
+          gameSettings.orientationMode === 'landscape'
+            ? 'landscape'
+            : gameSettings.orientationMode === 'portrait'
+              ? 'portrait'
+              : window.innerWidth > window.innerHeight
+                ? 'landscape'
+                : 'portrait';
+        orient.lock(targetLock).catch(() => {});
       }
     } catch {
       setIosFullscreenHint(true);
       setTimeout(() => setIosFullscreenHint(false), 5000);
     }
-  }, []);
+  }, [gameSettings.orientationMode]);
 
   useEffect(() => {
     const onFsChange = () => {
@@ -1174,6 +1183,48 @@ function GameRoomContent() {
                             }`}
                           >
                             {q}
+                          </button>
+                        )
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="rounded-lg border border-slate-800 bg-slate-900/70 p-2.5">
+                    <div className="mb-1.5 flex items-center justify-between">
+                      <span className="font-semibold text-slate-200">
+                        Mobile Orientation
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-3 gap-1">
+                      {(['auto', 'landscape', 'portrait'] as OrientationMode[]).map(
+                        (mode) => (
+                          <button
+                            key={mode}
+                            type="button"
+                            onClick={() => {
+                              handleUpdateSettings({ orientationMode: mode });
+                              const orient = screen.orientation as ScreenOrientation & {
+                                lock?: (o: string) => Promise<void>;
+                                unlock?: () => void;
+                              };
+                              if (orient) {
+                                if (mode === 'auto' && typeof orient.unlock === 'function') {
+                                  orient.unlock();
+                                } else if (
+                                  (mode === 'landscape' || mode === 'portrait') &&
+                                  typeof orient.lock === 'function'
+                                ) {
+                                  orient.lock(mode).catch(() => {});
+                                }
+                              }
+                            }}
+                            className={`rounded-md py-1 text-[11px] font-bold uppercase transition ${
+                              gameSettings.orientationMode === mode
+                                ? 'bg-cyan-500 text-slate-950'
+                                : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                            }`}
+                          >
+                            {mode}
                           </button>
                         )
                       )}

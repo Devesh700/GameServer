@@ -705,7 +705,7 @@ export abstract class BaseRaceRoom extends Room<RaceState> {
     let forwardSpeed = kin.vx * fx + kin.vy * fy;
     let lateralSpeed = kin.vx * rx + kin.vy * ry;
 
-    const wantsDrift = Boolean(input.drift) || (input.brake && Math.abs(input.steer) > 0.15);
+    const wantsDrift = Boolean(input.drift) && input.throttle && !input.brake;
     const canDrift =
       wantsDrift &&
       forwardSpeed >= phys.maxSpeed * 0.35 &&
@@ -716,9 +716,8 @@ export abstract class BaseRaceRoom extends Room<RaceState> {
       vehicle.driftCharge = Math.min(100, vehicle.driftCharge + 55 * dt);
       vehicle.boostFuel = Math.min(100, vehicle.boostFuel + phys.driftNitroGainPerSec * dt);
     } else if (vehicle.isDrifting) {
-      if (vehicle.driftCharge >= phys.miniTurboThreshold) {
+      if (vehicle.driftCharge >= phys.miniTurboThreshold && input.throttle && !input.brake) {
         this.miniTurboTimers.set(vehicle.sessionId, 0.9);
-        forwardSpeed = Math.max(forwardSpeed, phys.maxSpeed * phys.miniTurboBoostMultiplier);
       }
       vehicle.isDrifting = false;
       vehicle.driftCharge = 0;
@@ -733,7 +732,9 @@ export abstract class BaseRaceRoom extends Room<RaceState> {
       } else {
         this.miniTurboTimers.delete(vehicle.sessionId);
       }
-      miniTurboMult = phys.miniTurboBoostMultiplier;
+      if (input.throttle && !input.brake) {
+        miniTurboMult = phys.miniTurboBoostMultiplier;
+      }
     }
 
     const isBoosting = input.boost && input.throttle && vehicle.boostFuel > 0;
@@ -781,10 +782,11 @@ export abstract class BaseRaceRoom extends Room<RaceState> {
     }
 
     if (!onTrack && forwardSpeed > effectiveMaxSpeed) {
-      forwardSpeed = Math.max(effectiveMaxSpeed, forwardSpeed - phys.friction * 2.2 * dt);
+      forwardSpeed = Math.max(effectiveMaxSpeed, forwardSpeed - phys.friction * 1.4 * dt);
     }
 
-    forwardSpeed = Math.max(-phys.reverseMaxSpeed, Math.min(effectiveMaxSpeed, forwardSpeed));
+    const hardCap = phys.maxSpeed * Math.max(boostMult, 1.3);
+    forwardSpeed = Math.max(-phys.reverseMaxSpeed, Math.min(hardCap, forwardSpeed));
 
     // Bicycle / Ackermann steering (v * tan(delta) / wheelbase) with high-speed understeer
     const highSpeedUndersteer = vehicle.isDrifting
