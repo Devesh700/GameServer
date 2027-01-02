@@ -19,11 +19,12 @@ import {
   type TrackConfig,
   type Vec2
 } from '@gamehub/shared';
-import { createCarMesh3D, type CarMesh3D } from './carMesh3d';
+import { createCarMesh3D, type CarMesh3D, type DetachablePartKey } from './carMesh3d';
 import { TrafficManager, type TrafficVehicle } from './ai/TrafficManager';
 import { SoundEngine } from './audio/SoundEngine';
 import { InputManager } from './input/InputManager';
 import { ParticleSystem3D } from './particles3d';
+import { DebrisPool } from './physics/DebrisPool';
 import {
   CAR_SPECS,
   VehiclePhysicsEngine,
@@ -352,6 +353,9 @@ export class CarRaceGame {
   };
   private readonly trackAssets: Track3DAssets;
   private readonly particles: ParticleSystem3D;
+  private readonly debrisPool: DebrisPool;
+  private readonly tmpWorldPos = new THREE.Vector3();
+  private readonly tmpWorldQuat = new THREE.Quaternion();
   private readonly composer: EffectComposer;
   private readonly bloomPass: UnrealBloomPass;
   private useBloom = true;
@@ -379,6 +383,20 @@ export class CarRaceGame {
   private radioChatter: string | null = null;
   private spikeSlowTimer = 0;
   private readonly pendingInputs: PlayerInput[] = [];
+  private readonly predictionHistory: Array<{
+    seq: number;
+    timestamp: number;
+    x: number;
+    y: number;
+    angle: number;
+  }> = [];
+  private reconcileOffsetX = 0;
+  private reconcileOffsetY = 0;
+  private reconcileOffsetAngle = 0;
+  private readonly remoteBuffers = new Map<
+    string,
+    Array<{ t: number; x: number; y: number; angle: number; speed: number }>
+  >();
   private readonly unsubHandlers: Array<() => void> = [];
 
   private localPred: LocalPredictionState = {
@@ -584,6 +602,7 @@ export class CarRaceGame {
 
     this.particles = new ParticleSystem3D();
     this.scene.add(this.particles.group);
+    this.debrisPool = new DebrisPool(this.scene);
     this.policeAI = new PoliceAIManager(this.scene, this.track);
 
     // Modular Settings, Unified Input (Keyboard/Gamepad/Touch/Gyro) & Cannon-es Physics
@@ -912,7 +931,7 @@ export class CarRaceGame {
     this.spawnVisual(localSnap, true);
     this.initLocalPrediction(localSnap);
 
-    this.trafficManager = new TrafficManager(this.track, 7);
+    this.trafficManager = new TrafficManager(this.track, 30);
     for (const car of this.trafficManager.vehicles) {
       const snap: ServerVehicleSnapshot = {
         sessionId: car.id,
@@ -1100,7 +1119,7 @@ export class CarRaceGame {
       }
 
       if (id === this.localSessionId) {
-        // Prune acknowledged inputs from pending buffer
+        // Prune acknowledged inputs and reconcile against matching prediction history
         while (
           this.pendingInputs.length > 0 &&
           this.pendingInputs[0].seq <= snap.lastProcessedSeq
@@ -1108,11 +1127,51 @@ export class CarRaceGame {
           this.pendingInputs.shift();
         }
 
+        let matchedHist:
+          | { seq: number; timestamp: number; x: number; y: number; angle: number }
+          | undefined;
+        while (
+          this.predictionHistory.length > 0 &&
+          this.predictionHistory[0].seq <= snap.lastProcessedSeq
+        ) {
+          const item = this.predictionHistory.shift()!;
+          if (item.seq === snap.lastProcessedSeq) {
+            matchedHist = item;
+          }
+        }
+
         const phaseReset =
           (prevPhase === 'finished' || prevPhase === 'racing') &&
           (nextPhase === 'waiting' || nextPhase === 'countdown');
         if (!this.localPred.initialized || phaseReset) {
           this.initLocalPrediction(snap);
+        } else if (matchedHist && !this.isOfflineFreeRoam) {
+          const errX = snap.x - matchedHist.x;
+          const errY = snap.y - matchedHist.y;
+          const errDist = Math.hypot(errX, errY);
+          if (errDist > 420) {
+            this.initLocalPrediction(snap);
+          } else if (errDist > 16) {
+            this.reconcileOffsetX = errX;
+            this.reconcileOffsetY = errY;
+            this.reconcileOffsetAngle = normalizeAngle(snap.angle - matchedHist.angle);
+          }
+        }
+      } else {
+        let buf = this.remoteBuffers.get(id);
+        if (!buf) {
+          buf = [];
+          this.remoteBuffers.set(id, buf);
+        }
+        buf.push({
+          t: performance.now(),
+          x: snap.x,
+          y: snap.y,
+          angle: snap.angle,
+          speed: snap.speed
+        });
+        if (buf.length > 12) {
+          buf.shift();
         }
       }
     });
@@ -1123,6 +1182,7 @@ export class CarRaceGame {
         visual.mesh.dispose();
         this.visuals.delete(id);
         this.serverVehicles.delete(id);
+        this.remoteBuffers.delete(id);
       }
     }
   }
@@ -1150,6 +1210,10 @@ export class CarRaceGame {
     this.localPred.tcsActive = false;
     this.localPred.escActive = false;
     this.pendingInputs.length = 0;
+    this.predictionHistory.length = 0;
+    this.reconcileOffsetX = 0;
+    this.reconcileOffsetY = 0;
+    this.reconcileOffsetAngle = 0;
     this.physicsEngine.resetPose(snap.x, snap.y, snap.angle, snap.speed);
   }
 
@@ -1165,7 +1229,7 @@ export class CarRaceGame {
     const steerRounded = Math.round(input.steer * 100) / 100;
     const key = `${input.throttle ? 1 : 0}${input.brake ? 1 : 0}${steerRounded}${input.boost ? 1 : 0}${input.drift ? 1 : 0}`;
     const changed = key !== this.lastSentInputKey;
-    const intervalElapsed = time - this.lastSentInputAt >= 33;
+    const intervalElapsed = time - this.lastSentInputAt >= 40; // 25Hz throttle
 
     if (!changed && !intervalElapsed) {
       return;
@@ -1175,16 +1239,41 @@ export class CarRaceGame {
     this.lastSentInputAt = time;
     this.lastSentInputKey = key;
 
+    const ts = Math.round(time);
     const packet: PlayerInput = {
       seq: this.inputSeq,
+      timestamp: ts,
       ...input,
       steer: steerRounded
     };
     this.pendingInputs.push(packet);
-    if (this.pendingInputs.length > 120) {
+    if (this.pendingInputs.length > 90) {
       this.pendingInputs.shift();
     }
-    this.room.send('input', packet);
+
+    this.predictionHistory.push({
+      seq: this.inputSeq,
+      timestamp: ts,
+      x: this.localPred.x,
+      y: this.localPred.y,
+      angle: this.localPred.angle
+    });
+    if (this.predictionHistory.length > 90) {
+      this.predictionHistory.shift();
+    }
+
+    const flags =
+      (input.throttle ? 1 : 0) |
+      (input.brake ? 2 : 0) |
+      (input.boost ? 4 : 0) |
+      (input.drift ? 8 : 0);
+    // Compact array payload [seq, timestamp, flags, steerInt]
+    this.room.send('input', [
+      this.inputSeq,
+      ts,
+      flags,
+      Math.round(steerRounded * 1000)
+    ]);
   }
 
   private isOnTrack(x: number, y: number): boolean {
@@ -1288,6 +1377,7 @@ export class CarRaceGame {
         const spawn = this.track.spawnPoints[0];
         this.localPred.health = 100;
         this.localPred.isWrecked = false;
+        this.visuals.get(this.localSessionId)?.mesh.resetParts();
         this.physicsEngine.resetPose(spawn.x, spawn.y, spawn.angle, 0);
         this.localPred.x = spawn.x;
         this.localPred.y = spawn.y;
@@ -1395,6 +1485,13 @@ export class CarRaceGame {
       this.localPred.vx *= 0.65;
       this.localPred.vy *= 0.65;
       this.triggerImpact(this.localPred.x, this.localPred.y, 6.0, impactForce);
+      this.applyCrashDamage(
+        this.localSessionId,
+        'front',
+        impactForce,
+        this.localPred.vx,
+        this.localPred.vy
+      );
       if (this.isOfflineFreeRoam && impactForce > 110) {
         this.wantedSystem.addCrime('hit_barrier', 'PROPERTY DAMAGE (BARRIER)', 20, 5.0);
       }
@@ -1476,6 +1573,28 @@ export class CarRaceGame {
           const hitZ = (this.localPred.y + other.y) * 0.5;
           this.triggerImpact(hitX, hitZ, Math.min(8.5, 3 + impactForce * 0.02), impactForce);
           this.particles.emitSmoke(hitX, 3, hitZ, true);
+
+          // Determine impacted zone relative to local car orientation
+          const relX = other.x - this.localPred.x;
+          const relY = other.y - this.localPred.y;
+          const localForward = relX * fx + relY * fy;
+          const localSide = relX * rx + relY * ry;
+          const zone: 'front' | 'rear' | 'left' | 'right' =
+            Math.abs(localForward) >= Math.abs(localSide)
+              ? localForward >= 0
+                ? 'front'
+                : 'rear'
+              : localSide >= 0
+                ? 'right'
+                : 'left';
+          this.applyCrashDamage(
+            this.localSessionId,
+            zone,
+            impactForce,
+            this.localPred.vx,
+            this.localPred.vy
+          );
+          this.applyCrashDamage(id, 'front', impactForce, ovx, ovy);
         }
 
         this.physicsEngine.setPositionVelocity(
@@ -1556,30 +1675,25 @@ export class CarRaceGame {
       );
     }
 
-    // 11. Lag-Free Non-Snapping Error Blending against Server State (online only)
-    // Never hard-snap heading/steering/position on slow connections unless teleported (>450px).
+    // 11. Seq-Indexed Server Reconciliation (50-100ms smooth correction, zero 1s rubber-banding)
     if (!this.isOfflineFreeRoam && serverLocal) {
-      const err = Math.hypot(
-        serverLocal.x - this.localPred.x,
-        serverLocal.y - this.localPred.y
-      );
-      if (err > 450) {
-        this.initLocalPrediction(serverLocal);
-      } else {
-        const posBlend = 1 - Math.exp(-4.5 * dt);
-        const angleBlend = 1 - Math.exp(-5.0 * dt);
-        this.localPred.x = lerp(this.localPred.x, serverLocal.x, posBlend);
-        this.localPred.y = lerp(this.localPred.y, serverLocal.y, posBlend);
-        this.localPred.angle = lerpAngle(
-          this.localPred.angle,
-          serverLocal.angle,
-          angleBlend
-        );
-        this.localPred.boostFuel = lerp(
-          this.localPred.boostFuel,
-          serverLocal.boostFuel,
-          posBlend
-        );
+      if (
+        Math.abs(this.reconcileOffsetX) > 0.05 ||
+        Math.abs(this.reconcileOffsetY) > 0.05 ||
+        Math.abs(this.reconcileOffsetAngle) > 0.002
+      ) {
+        const corr = 1 - Math.exp(-15 * dt);
+        const stepX = this.reconcileOffsetX * corr;
+        const stepY = this.reconcileOffsetY * corr;
+        const stepAng = this.reconcileOffsetAngle * corr;
+
+        this.localPred.x += stepX;
+        this.localPred.y += stepY;
+        this.localPred.angle = normalizeAngle(this.localPred.angle + stepAng);
+        this.reconcileOffsetX -= stepX;
+        this.reconcileOffsetY -= stepY;
+        this.reconcileOffsetAngle -= stepAng;
+
         this.physicsEngine.setPositionVelocity(
           this.localPred.x,
           this.localPred.y,
@@ -1587,6 +1701,58 @@ export class CarRaceGame {
           this.localPred.vy,
           this.localPred.angle
         );
+      }
+      this.localPred.boostFuel = lerp(
+        this.localPred.boostFuel,
+        serverLocal.boostFuel,
+        1 - Math.exp(-6 * dt)
+      );
+    }
+  }
+
+  private applyCrashDamage(
+    vehicleId: string,
+    zone: 'front' | 'rear' | 'left' | 'right',
+    impactForce: number,
+    vx: number,
+    vz: number
+  ): void {
+    const visual = this.visuals.get(vehicleId);
+    if (!visual) return;
+
+    if (impactForce >= 90) {
+      visual.mesh.deformZone(zone, impactForce / 220);
+    }
+
+    if (impactForce >= 165) {
+      const candidates: DetachablePartKey[] =
+        zone === 'front'
+          ? ['frontBumper', 'hood']
+          : zone === 'rear'
+            ? ['rearBumper']
+            : zone === 'left'
+              ? ['leftDoor']
+              : ['rightDoor'];
+
+      for (const partKey of candidates) {
+        if (!visual.mesh.detachedParts.has(partKey)) {
+          const partMesh = visual.mesh.parts[partKey];
+          if (partMesh && partMesh.visible) {
+            visual.mesh.detachedParts.add(partKey);
+            partMesh.getWorldPosition(this.tmpWorldPos);
+            partMesh.getWorldQuaternion(this.tmpWorldQuat);
+            partMesh.visible = false;
+            this.debrisPool.spawn(
+              partMesh,
+              this.tmpWorldPos,
+              this.tmpWorldQuat,
+              vx,
+              vz,
+              impactForce
+            );
+          }
+          break;
+        }
       }
     }
   }
@@ -1656,15 +1822,40 @@ export class CarRaceGame {
           this.cameraMode !== 'hood' && this.cameraMode !== 'bumper';
         visual.mesh.bodyPivot.visible = this.cameraMode !== 'bumper';
       } else {
-        visual.renderX = lerp(visual.renderX, snap.x, remoteAlpha);
-        visual.renderZ = lerp(visual.renderZ, snap.y, remoteAlpha);
+        const buf = this.remoteBuffers.get(id);
+        const renderTime = performance.now() - 100;
+        let targetX = snap.x;
+        let targetZ = snap.y;
+        let targetAngle = snap.angle;
+        let targetSpeed = snap.speed;
+
+        if (buf && buf.length >= 2) {
+          let s0 = buf[0];
+          let s1 = buf[buf.length - 1];
+          for (let i = 0; i < buf.length - 1; i++) {
+            if (buf[i].t <= renderTime && buf[i + 1].t >= renderTime) {
+              s0 = buf[i];
+              s1 = buf[i + 1];
+              break;
+            }
+          }
+          const span = Math.max(1, s1.t - s0.t);
+          const alpha = Math.max(0, Math.min(1, (renderTime - s0.t) / span));
+          targetX = lerp(s0.x, s1.x, alpha);
+          targetZ = lerp(s0.y, s1.y, alpha);
+          targetAngle = lerpAngle(s0.angle, s1.angle, alpha);
+          targetSpeed = lerp(s0.speed, s1.speed, alpha);
+        }
+
+        visual.renderX = lerp(visual.renderX, targetX, remoteAlpha);
+        visual.renderZ = lerp(visual.renderZ, targetZ, remoteAlpha);
         visual.renderAngle = lerpAngle(
           visual.renderAngle,
-          snap.angle,
+          targetAngle,
           remoteAlpha
         );
-        visual.renderSpeed = lerp(visual.renderSpeed, snap.speed, remoteAlpha);
-        boosting = snap.speed > this.physicsCfg.maxSpeed * 1.05;
+        visual.renderSpeed = lerp(visual.renderSpeed, targetSpeed, remoteAlpha);
+        boosting = targetSpeed > this.physicsCfg.maxSpeed * 1.05;
         if (snap.isDrifting) {
           targetSlip = 0.25;
         }
@@ -2252,6 +2443,7 @@ export class CarRaceGame {
 
     this.updateVisuals(input, dt);
     this.particles.update(dt);
+    this.debrisPool.update(dt);
     this.updateCameraAndShadows(dt);
     this.emitHud(false, now);
 
@@ -2301,6 +2493,7 @@ export class CarRaceGame {
     this.serverVehicles.clear();
 
     this.particles.dispose();
+    this.debrisPool.dispose();
     this.trackAssets.dispose();
     if (this.planarReflector) {
       this.scene.remove(this.planarReflector);

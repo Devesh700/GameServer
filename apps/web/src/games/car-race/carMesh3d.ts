@@ -1,5 +1,13 @@
 import * as THREE from 'three';
 import type { CarSpec } from './physics/VehiclePhysics';
+import { loadCarGltf } from './assetLoader';
+
+export type DetachablePartKey =
+  | 'frontBumper'
+  | 'rearBumper'
+  | 'hood'
+  | 'leftDoor'
+  | 'rightDoor';
 
 export interface CarMesh3D {
   root: THREE.Group;
@@ -15,7 +23,11 @@ export interface CarMesh3D {
   lightbarRed?: THREE.MeshStandardMaterial;
   lightbarBlue?: THREE.MeshStandardMaterial;
   nameplate: THREE.Sprite;
+  parts: Record<DetachablePartKey, THREE.Mesh>;
+  detachedParts: Set<DetachablePartKey>;
   applyDamage: (health01: number) => void;
+  deformZone: (zone: 'front' | 'rear' | 'left' | 'right', intensity: number) => void;
+  resetParts: () => void;
   dispose: () => void;
 }
 
@@ -35,8 +47,8 @@ let sharedMats: {
   disc: THREE.MeshStandardMaterial;
   caliper: THREE.MeshStandardMaterial;
   exhaust: THREE.MeshStandardMaterial;
-  shadow: THREE.MeshBasicMaterial;
-  cone: THREE.MeshBasicMaterial;
+  shadow: THREE.MeshStandardMaterial;
+  cone: THREE.MeshStandardMaterial;
 } | null = null;
 
 const sharedBodyMats = new Map<string, THREE.MeshPhysicalMaterial>();
@@ -57,8 +69,8 @@ function getSharedBodyMat(colorHex: number): THREE.MeshPhysicalMaterial {
   if (!m) {
     m = new THREE.MeshPhysicalMaterial({
       color: colorHex,
-      metalness: 0.82,
-      roughness: 0.18,
+      metalness: 0.75,
+      roughness: 0.22,
       clearcoat: 1.0,
       clearcoatRoughness: 0.06,
       envMapIntensity: 1.35
@@ -72,9 +84,11 @@ function getSharedMaterials() {
   if (sharedMats) return sharedMats;
   sharedMats = {
     cabin: new THREE.MeshPhysicalMaterial({
-      color: 0x0a0e14,
-      metalness: 0.92,
-      roughness: 0.08,
+      color: 0x090d12,
+      metalness: 0.9,
+      roughness: 0.1,
+      transparent: true,
+      opacity: 0.85,
       clearcoat: 1.0,
       clearcoatRoughness: 0.04,
       envMapIntensity: 1.4
@@ -92,8 +106,8 @@ function getSharedMaterials() {
     }),
     wheel: new THREE.MeshStandardMaterial({
       color: 0x141517,
-      roughness: 0.92,
-      metalness: 0.04
+      roughness: 0.9,
+      metalness: 0.0
     }),
     rim: new THREE.MeshStandardMaterial({
       color: 0xcbd5e1,
@@ -116,13 +130,18 @@ function getSharedMaterials() {
       metalness: 0.9,
       roughness: 0.2
     }),
-    shadow: new THREE.MeshBasicMaterial({
+    shadow: new THREE.MeshStandardMaterial({
       map: getShadowTexture(),
+      roughness: 1.0,
+      metalness: 0.0,
       transparent: true,
       depthWrite: false
     }),
-    cone: new THREE.MeshBasicMaterial({
-      map: getHeadlightConeTexture(),
+    cone: new THREE.MeshStandardMaterial({
+      color: 0x000000,
+      emissive: 0xe0f2fe,
+      emissiveMap: getHeadlightConeTexture(),
+      emissiveIntensity: 0.95,
       transparent: true,
       blending: THREE.AdditiveBlending,
       depthWrite: false
@@ -369,14 +388,48 @@ export function createCarMesh3D(
   lowerBody.castShadow = true;
   bodyPivot.add(lowerBody);
 
-  // Low Front Splitter / SUV Skidplate / Police Push-Bar
-  const splitter = new THREE.Mesh(
-    new THREE.BoxGeometry(isPolice ? 4.2 : 6, isSuv ? 2.0 : 1.1, 20.6),
+  // Low Front Bumper / Splitter / SUV Skidplate / Police Push-Bar (Detachable)
+  const frontBumper = new THREE.Mesh(
+    new THREE.BoxGeometry(isPolice ? 4.2 : 6, isSuv ? 2.4 : 1.6, 20.4),
     trimMat
   );
-  splitter.position.set(19.5, 2.5 + rideHeight * 0.5, 0);
-  splitter.castShadow = true;
-  bodyPivot.add(splitter);
+  frontBumper.position.set(19.5, 2.7 + rideHeight * 0.5, 0);
+  frontBumper.castShadow = true;
+  bodyPivot.add(frontBumper);
+
+  // Rear Bumper (Detachable)
+  const rearBumper = new THREE.Mesh(
+    new THREE.BoxGeometry(4.2, isSuv ? 2.6 : 1.9, 20.2),
+    trimMat
+  );
+  rearBumper.position.set(-19.5, 3.0 + rideHeight * 0.5, 0);
+  rearBumper.castShadow = true;
+  bodyPivot.add(rearBumper);
+
+  // Left & Right Doors (Detachable)
+  const doorGeo = getSharedGeo('carDoor', () => new THREE.BoxGeometry(15.5, 4.4, 1.1));
+  const leftDoor = new THREE.Mesh(doorGeo, bodyMat);
+  leftDoor.position.set(0, 5.2 + rideHeight, -9.8);
+  leftDoor.castShadow = true;
+  bodyPivot.add(leftDoor);
+
+  const rightDoor = new THREE.Mesh(doorGeo, bodyMat);
+  rightDoor.position.set(0, 5.2 + rideHeight, 9.8);
+  rightDoor.castShadow = true;
+  bodyPivot.add(rightDoor);
+
+  // Optional GLTF Model Override from /public/assets/cars/<carId>.glb
+  void loadCarGltf(carId).then((gltfRoot) => {
+    if (!gltfRoot) return;
+    lowerBody.visible = false;
+    hood.visible = false;
+    frontBumper.visible = false;
+    rearBumper.visible = false;
+    leftDoor.visible = false;
+    rightDoor.visible = false;
+    gltfRoot.scale.setScalar(10);
+    bodyPivot.add(gltfRoot);
+  });
 
   if (isPolice) {
     const pushBar = new THREE.Mesh(
@@ -607,17 +660,110 @@ export function createCarMesh3D(
     rearRightMount
   ];
 
-  // Damage deformation helper (visible dents & dimmed headlights; shared bodyMat stays intact)
-  const baseHoodY = hood.position.y;
-  const baseHoodRot = hood.rotation.z;
-  const baseSplitterY = splitter.position.y;
+  // Damage deformation & detachable parts state
+  const detachedParts = new Set<DetachablePartKey>();
+  const parts: Record<DetachablePartKey, THREE.Mesh> = {
+    frontBumper,
+    rearBumper,
+    hood,
+    leftDoor,
+    rightDoor
+  };
+  const baseTransforms: Record<
+    DetachablePartKey,
+    { x: number; y: number; z: number; rx: number; ry: number; rz: number }
+  > = {
+    frontBumper: {
+      x: frontBumper.position.x,
+      y: frontBumper.position.y,
+      z: frontBumper.position.z,
+      rx: frontBumper.rotation.x,
+      ry: frontBumper.rotation.y,
+      rz: frontBumper.rotation.z
+    },
+    rearBumper: {
+      x: rearBumper.position.x,
+      y: rearBumper.position.y,
+      z: rearBumper.position.z,
+      rx: rearBumper.rotation.x,
+      ry: rearBumper.rotation.y,
+      rz: rearBumper.rotation.z
+    },
+    hood: {
+      x: hood.position.x,
+      y: hood.position.y,
+      z: hood.position.z,
+      rx: hood.rotation.x,
+      ry: hood.rotation.y,
+      rz: hood.rotation.z
+    },
+    leftDoor: {
+      x: leftDoor.position.x,
+      y: leftDoor.position.y,
+      z: leftDoor.position.z,
+      rx: leftDoor.rotation.x,
+      ry: leftDoor.rotation.y,
+      rz: leftDoor.rotation.z
+    },
+    rightDoor: {
+      x: rightDoor.position.x,
+      y: rightDoor.position.y,
+      z: rightDoor.position.z,
+      rx: rightDoor.rotation.x,
+      ry: rightDoor.rotation.y,
+      rz: rightDoor.rotation.z
+    }
+  };
+
   const applyDamage = (health01: number) => {
     const dmg = Math.max(0, Math.min(1, 1 - health01));
-    hood.position.y = baseHoodY - dmg * 0.85;
-    hood.rotation.z = baseHoodRot + dmg * 0.16;
-    splitter.position.y = baseSplitterY - dmg * 0.7;
-    splitter.rotation.y = dmg * 0.08;
+    if (!detachedParts.has('hood')) {
+      hood.position.y = baseTransforms.hood.y - dmg * 0.85;
+      hood.rotation.z = baseTransforms.hood.rz + dmg * 0.18;
+    }
+    if (!detachedParts.has('frontBumper')) {
+      frontBumper.position.y = baseTransforms.frontBumper.y - dmg * 0.7;
+      frontBumper.rotation.y = baseTransforms.frontBumper.ry + dmg * 0.1;
+    }
     headlightMat.emissiveIntensity = health01 <= 0.05 ? 0.1 : 2.2 - dmg * 1.4;
+  };
+
+  const deformZone = (
+    zone: 'front' | 'rear' | 'left' | 'right',
+    intensity: number
+  ) => {
+    const amt = Math.min(1, Math.max(0.15, intensity));
+    if (zone === 'front') {
+      if (!detachedParts.has('frontBumper')) {
+        frontBumper.position.x -= amt * 1.1;
+        frontBumper.rotation.z += (Math.random() - 0.5) * 0.18 * amt;
+      }
+      if (!detachedParts.has('hood')) {
+        hood.rotation.z += 0.14 * amt;
+        hood.position.y += 0.45 * amt;
+      }
+    } else if (zone === 'rear' && !detachedParts.has('rearBumper')) {
+      rearBumper.position.x += amt * 1.1;
+      rearBumper.rotation.y += (Math.random() - 0.5) * 0.2 * amt;
+    } else if (zone === 'left' && !detachedParts.has('leftDoor')) {
+      leftDoor.position.z += 0.7 * amt;
+      leftDoor.rotation.x += 0.12 * amt;
+    } else if (zone === 'right' && !detachedParts.has('rightDoor')) {
+      rightDoor.position.z -= 0.7 * amt;
+      rightDoor.rotation.x -= 0.12 * amt;
+    }
+  };
+
+  const resetParts = () => {
+    detachedParts.clear();
+    (Object.keys(parts) as DetachablePartKey[]).forEach((k) => {
+      const m = parts[k];
+      const b = baseTransforms[k];
+      m.visible = true;
+      m.position.set(b.x, b.y, b.z);
+      m.rotation.set(b.rx, b.ry, b.rz);
+    });
+    headlightMat.emissiveIntensity = 2.2;
   };
 
   // Floating Nameplate
@@ -657,7 +803,11 @@ export function createCarMesh3D(
     lightbarRed,
     lightbarBlue,
     nameplate,
+    parts,
+    detachedParts,
     applyDamage,
+    deformZone,
+    resetParts,
     dispose
   };
 }

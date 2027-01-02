@@ -61,10 +61,75 @@ function normalizeAngle(a: number): number {
 export class TrafficManager {
   readonly vehicles: TrafficVehicle[] = [];
   private track: TrackConfig;
+  private readonly cellSize = 180;
+  private readonly grid = new Map<number, TrafficVehicle[]>();
+  private readonly cellPool: TrafficVehicle[][] = [];
 
-  constructor(track: TrackConfig, count = 7) {
+  constructor(track: TrackConfig, count = 30) {
     this.track = track;
     this.spawnInitial(count);
+  }
+
+  private hashCell(cx: number, cy: number): number {
+    return ((cx + 512) << 12) | (cy + 512);
+  }
+
+  private rebuildSpatialGrid(): void {
+    for (const bucket of this.grid.values()) {
+      bucket.length = 0;
+      this.cellPool.push(bucket);
+    }
+    this.grid.clear();
+
+    for (const car of this.vehicles) {
+      const cx = Math.floor(car.x / this.cellSize);
+      const cy = Math.floor(car.y / this.cellSize);
+      const key = this.hashCell(cx, cy);
+      let bucket = this.grid.get(key);
+      if (!bucket) {
+        bucket = this.cellPool.pop() ?? [];
+        this.grid.set(key, bucket);
+      }
+      bucket.push(car);
+    }
+  }
+
+  private recycleAheadOfPlayer(
+    car: TrafficVehicle,
+    playerX: number,
+    playerY: number
+  ): void {
+    const wps = this.track.waypoints;
+    if (wps.length < 2) return;
+
+    // Pick nearest waypoint to player, then jump 2-4 waypoints ahead
+    let nearestIdx = 0;
+    let bestDistSq = Number.POSITIVE_INFINITY;
+    for (let i = 0; i < wps.length; i++) {
+      const dx = wps[i].x - playerX;
+      const dy = wps[i].y - playerY;
+      const dSq = dx * dx + dy * dy;
+      if (dSq < bestDistSq) {
+        bestDistSq = dSq;
+        nearestIdx = i;
+      }
+    }
+
+    const aheadOffset = 2 + Math.floor(Math.random() * 3);
+    const wpIdx = (nearestIdx + aheadOffset) % wps.length;
+    const wp = wps[wpIdx];
+    const nextWp = wps[(wpIdx + 1) % wps.length];
+    const ang = Math.atan2(nextWp.y - wp.y, nextWp.x - wp.x);
+    car.angle = ang;
+    car.x = wp.x - Math.sin(ang) * car.laneOffset + (Math.random() - 0.5) * 35;
+    car.y = wp.y + Math.cos(ang) * car.laneOffset + (Math.random() - 0.5) * 35;
+    car.waypointIndex = (wpIdx + 1) % wps.length;
+    car.speed = car.targetSpeed;
+    car.vx = Math.cos(ang) * car.speed;
+    car.vy = Math.sin(ang) * car.speed;
+    car.health = 100;
+    car.isWrecked = false;
+    car.wreckTimer = 0;
   }
 
   private spawnInitial(count: number): void {
@@ -114,7 +179,18 @@ export class TrafficManager {
     const wps = this.track.waypoints;
     if (wps.length < 2) return;
 
+    this.rebuildSpatialGrid();
+    const recycleDistSq = 1350 * 1350;
+
     for (const car of this.vehicles) {
+      const distPlayerSq =
+        (car.x - player.x) * (car.x - player.x) +
+        (car.y - player.y) * (car.y - player.y);
+      if (distPlayerSq > recycleDistSq && !car.isWrecked) {
+        this.recycleAheadOfPlayer(car, player.x, player.y);
+        continue;
+      }
+
       if (car.isWrecked) {
         car.speed *= Math.exp(-3.5 * dt);
         car.vx *= Math.exp(-3.5 * dt);
@@ -172,15 +248,23 @@ export class TrafficManager {
         }
       }
 
-      // 2. Yield / slow down for cars ahead in same lane
-      for (const other of this.vehicles) {
-        if (other.id === car.id) continue;
-        const ox = other.x - car.x;
-        const oy = other.y - car.y;
-        const ahead = ox * fx + oy * fy;
-        const lat = Math.abs(-ox * fy + oy * fx);
-        if (ahead > 20 && ahead < 105 && lat < 26) {
-          desiredSpeed = Math.min(desiredSpeed, Math.max(0, other.speed * 0.85));
+      // 2. Yield / slow down for cars ahead in same lane via O(1) spatial hash lookup
+      const cx = Math.floor(car.x / this.cellSize);
+      const cy = Math.floor(car.y / this.cellSize);
+      for (let oxCell = -1; oxCell <= 1; oxCell++) {
+        for (let oyCell = -1; oyCell <= 1; oyCell++) {
+          const bucket = this.grid.get(this.hashCell(cx + oxCell, cy + oyCell));
+          if (!bucket) continue;
+          for (const other of bucket) {
+            if (other.id === car.id) continue;
+            const ox = other.x - car.x;
+            const oy = other.y - car.y;
+            const ahead = ox * fx + oy * fy;
+            const lat = Math.abs(-ox * fy + oy * fx);
+            if (ahead > 20 && ahead < 105 && lat < 26) {
+              desiredSpeed = Math.min(desiredSpeed, Math.max(0, other.speed * 0.85));
+            }
+          }
         }
       }
 
@@ -213,25 +297,34 @@ export class TrafficManager {
       car.y += car.vy * dt;
     }
 
-    // Traffic-to-traffic elastic collision
+    // Traffic-to-traffic elastic collision via spatial hash grid (no O(N^2))
     const minDist = 38;
-    for (let i = 0; i < this.vehicles.length; i++) {
-      for (let j = i + 1; j < this.vehicles.length; j++) {
-        const a = this.vehicles[i];
-        const b = this.vehicles[j];
-        const dx = b.x - a.x;
-        const dy = b.y - a.y;
-        const dist = Math.hypot(dx, dy);
-        if (dist > 0.001 && dist < minDist) {
-          const nx = dx / dist;
-          const ny = dy / dist;
-          const overlap = (minDist - dist) * 0.5;
-          a.x -= nx * overlap;
-          a.y -= ny * overlap;
-          b.x += nx * overlap;
-          b.y += ny * overlap;
-          a.speed *= 0.85;
-          b.speed *= 0.85;
+    const minDistSq = minDist * minDist;
+    for (const a of this.vehicles) {
+      const cx = Math.floor(a.x / this.cellSize);
+      const cy = Math.floor(a.y / this.cellSize);
+      for (let oxCell = -1; oxCell <= 1; oxCell++) {
+        for (let oyCell = -1; oyCell <= 1; oyCell++) {
+          const bucket = this.grid.get(this.hashCell(cx + oxCell, cy + oyCell));
+          if (!bucket) continue;
+          for (const b of bucket) {
+            if (a.id >= b.id) continue;
+            const dx = b.x - a.x;
+            const dy = b.y - a.y;
+            const distSq = dx * dx + dy * dy;
+            if (distSq > 0.0001 && distSq < minDistSq) {
+              const dist = Math.sqrt(distSq);
+              const nx = dx / dist;
+              const ny = dy / dist;
+              const overlap = (minDist - dist) * 0.5;
+              a.x -= nx * overlap;
+              a.y -= ny * overlap;
+              b.x += nx * overlap;
+              b.y += ny * overlap;
+              a.speed *= 0.85;
+              b.speed *= 0.85;
+            }
+          }
         }
       }
     }

@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import type { TrackConfig, Vec2 } from '@gamehub/shared';
 import type { WeatherMode } from './types';
+import { loadBuildingGltf } from './assetLoader';
 
 export type CarRaceMapId = 'coastal-highway' | 'alpine-pass' | 'city-circuit' | 'metro-open-world';
 
@@ -1142,6 +1143,14 @@ export function buildTrack3D(
           lod.addLevel(lowMesh, 1800);
           lod.position.set(lm.x, 0, lm.z);
           group.add(lod);
+
+          void loadBuildingGltf('tower').then((gltfBuilding) => {
+            if (!gltfBuilding) return;
+            base.visible = false;
+            spire.visible = false;
+            gltfBuilding.scale.setScalar(25);
+            highGroup.add(gltfBuilding);
+          });
         }
       }
     } else {

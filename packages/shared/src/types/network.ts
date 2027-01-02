@@ -2,6 +2,7 @@ import type { GameMode, GameSlug, MapId, MatchResultPayload, RoomPhase } from '.
 
 export interface PlayerInput {
   seq: number;
+  timestamp?: number;
   throttle: boolean;
   brake: boolean;
   steer: number;

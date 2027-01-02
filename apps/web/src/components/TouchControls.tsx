@@ -1,7 +1,15 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
-import { Camera, Flame, Octagon, Smartphone, Zap } from 'lucide-react';
+import {
+  Camera,
+  ChevronLeft,
+  ChevronRight,
+  Flame,
+  Octagon,
+  Smartphone,
+  Zap
+} from 'lucide-react';
 import type { PlayerInput } from '@gamehub/shared';
 import type { TouchSteeringMode } from '@/games/car-race/settings';
 
@@ -47,14 +55,13 @@ export function TouchControls({
   onToggleSteeringMode,
   onCalibrateGyro
 }: TouchControlsProps) {
-  const [autoAccel, setAutoAccel] = useState(true);
+  const [autoAccel, setAutoAccel] = useState(false);
   const [isTouchDevice, setIsTouchDevice] = useState(false);
   const [isPortrait, setIsPortrait] = useState(false);
   const [gyroReady, setGyroReady] = useState(false);
 
-  const wheelRef = useRef<HTMLDivElement | null>(null);
-  const knobRef = useRef<HTMLDivElement | null>(null);
-  const activePointerIdRef = useRef<number | null>(null);
+  const leftHeldRef = useRef(false);
+  const rightHeldRef = useRef(false);
 
   const localRef = useRef<TouchInputState>({
     throttle: false,
@@ -128,44 +135,11 @@ export function TouchControls({
     }
   }
 
-  function applyWheelVisual(normX: number) {
-    if (wheelRef.current) {
-      wheelRef.current.style.transform = `rotate(${normX * 42}deg)`;
-    }
-    if (knobRef.current) {
-      knobRef.current.style.transform = `translate(${normX * 26}px, 0px)`;
-    }
-  }
-
-  function handleSteerFromPointer(clientX: number) {
-    const el = wheelRef.current;
-    if (!el) return;
-    const rect = el.getBoundingClientRect();
-    const centerX = rect.left + rect.width / 2;
-    const radius = Math.max(24, rect.width / 2);
-    const norm = Math.max(-1, Math.min(1, (clientX - centerX) / radius));
-    const deadzone = 0.12;
-    const rawSteer =
-      Math.abs(norm) < deadzone
-        ? 0
-        : (norm - Math.sign(norm) * deadzone) / (1 - deadzone);
-    const steer = Number(
-      Math.max(-1, Math.min(1, rawSteer)).toFixed(3)
-    ) as TouchInputState['steer'];
-
-    applyWheelVisual(norm);
-
-    if (isTouchDevice && autoAccel && !localRef.current.throttle) {
-      updateState({ steer, throttle: true });
-    } else if (localRef.current.steer !== steer) {
+  function syncArrowSteer() {
+    const steer = (rightHeldRef.current ? 1 : 0) - (leftHeldRef.current ? 1 : 0);
+    if (localRef.current.steer !== steer) {
       updateState({ steer });
     }
-  }
-
-  function resetSteer() {
-    activePointerIdRef.current = null;
-    applyWheelVisual(0);
-    updateState({ steer: 0 });
   }
 
   function handleToggleAutoAccel() {
@@ -283,52 +257,78 @@ export function TouchControls({
             </div>
           </div>
         ) : (
-          <div>
-            <div
-              ref={wheelRef}
+          <div className="flex items-center gap-2.5 select-none touch-none">
+            <button
+              type="button"
               onPointerDown={(e) => {
                 e.stopPropagation();
-                activePointerIdRef.current = e.pointerId;
-                e.currentTarget.setPointerCapture(e.pointerId);
-                handleSteerFromPointer(e.clientX);
+                leftHeldRef.current = true;
+                syncArrowSteer();
               }}
-              onPointerMove={(e) => {
-                if (activePointerIdRef.current !== e.pointerId) return;
+              onPointerUp={() => {
+                leftHeldRef.current = false;
+                syncArrowSteer();
+              }}
+              onPointerCancel={() => {
+                leftHeldRef.current = false;
+                syncArrowSteer();
+              }}
+              onTouchStart={(e) => {
                 e.stopPropagation();
-                handleSteerFromPointer(e.clientX);
+                leftHeldRef.current = true;
+                syncArrowSteer();
               }}
-              onPointerUp={(e) => {
-                if (activePointerIdRef.current !== e.pointerId) return;
-                e.stopPropagation();
-                resetSteer();
+              onTouchEnd={() => {
+                leftHeldRef.current = false;
+                syncArrowSteer();
               }}
-              onPointerCancel={(e) => {
-                if (activePointerIdRef.current !== e.pointerId) return;
-                resetSteer();
+              onTouchCancel={() => {
+                leftHeldRef.current = false;
+                syncArrowSteer();
               }}
-              role="slider"
-              aria-label="Circular Steering Wheel"
-              aria-valuemin={-1}
-              aria-valuemax={1}
-              aria-valuenow={0}
-              className={`relative flex items-center justify-center rounded-full border-2 border-cyan-400/50 bg-slate-950/80 shadow-[0_0_24px_rgba(6,182,212,0.2)] backdrop-blur-md transition-transform duration-75 ${
-                isPortrait ? 'h-28 w-28 sm:h-32 sm:w-32' : 'h-24 w-24 sm:h-28 sm:w-28'
+              className={`flex items-center justify-center rounded-2xl border border-cyan-400/60 bg-slate-950/65 text-cyan-300 shadow-[0_0_18px_rgba(6,182,212,0.2)] backdrop-blur-md transition-transform active:scale-95 active:bg-cyan-500 active:text-slate-950 select-none touch-none ${
+                isPortrait ? 'h-20 w-20' : 'h-16 w-20 sm:h-20 sm:w-20'
               }`}
+              aria-label="Steer Left"
             >
-              <div className="pointer-events-none absolute inset-2 rounded-full border-2 border-slate-700/80" />
-              <div className="pointer-events-none absolute h-1.5 w-20 rounded-full bg-slate-700/80" />
-              <div className="pointer-events-none absolute top-1/2 h-10 w-1.5 rounded-full bg-slate-700/80" />
-              <div className="pointer-events-none absolute top-1.5 h-2.5 w-1.5 rounded-full bg-cyan-400" />
-              <div
-                ref={knobRef}
-                className="pointer-events-none flex h-9 w-9 items-center justify-center rounded-full border border-cyan-300/70 bg-slate-900 shadow-inner transition-transform duration-75"
-              >
-                <span className="h-2.5 w-2.5 rounded-full bg-cyan-400" />
-              </div>
-            </div>
-            <p className="mt-1 text-center text-[9px] font-bold uppercase tracking-widest text-slate-400">
-              Steer
-            </p>
+              <ChevronLeft className="h-9 w-9" />
+            </button>
+
+            <button
+              type="button"
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                rightHeldRef.current = true;
+                syncArrowSteer();
+              }}
+              onPointerUp={() => {
+                rightHeldRef.current = false;
+                syncArrowSteer();
+              }}
+              onPointerCancel={() => {
+                rightHeldRef.current = false;
+                syncArrowSteer();
+              }}
+              onTouchStart={(e) => {
+                e.stopPropagation();
+                rightHeldRef.current = true;
+                syncArrowSteer();
+              }}
+              onTouchEnd={() => {
+                rightHeldRef.current = false;
+                syncArrowSteer();
+              }}
+              onTouchCancel={() => {
+                rightHeldRef.current = false;
+                syncArrowSteer();
+              }}
+              className={`flex items-center justify-center rounded-2xl border border-cyan-400/60 bg-slate-950/65 text-cyan-300 shadow-[0_0_18px_rgba(6,182,212,0.2)] backdrop-blur-md transition-transform active:scale-95 active:bg-cyan-500 active:text-slate-950 select-none touch-none ${
+                isPortrait ? 'h-20 w-20' : 'h-16 w-20 sm:h-20 sm:w-20'
+              }`}
+              aria-label="Steer Right"
+            >
+              <ChevronRight className="h-9 w-9" />
+            </button>
           </div>
         )}
       </div>
@@ -348,7 +348,7 @@ export function TouchControls({
           Auto {autoAccel ? 'ON' : 'OFF'}
         </button>
 
-        <div className="flex items-end gap-2.5">
+        <div className="flex items-end gap-2.5 select-none touch-none">
           <button
             type="button"
             onPointerDown={(e) => {
@@ -356,10 +356,15 @@ export function TouchControls({
               updateState({ brake: true });
             }}
             onPointerUp={() => updateState({ brake: false })}
-            onPointerLeave={() => updateState({ brake: false })}
             onPointerCancel={() => updateState({ brake: false })}
-            className="flex h-20 w-16 -skew-x-6 flex-col items-center justify-center rounded-xl border border-rose-500/60 bg-slate-900/85 text-rose-400 shadow-lg backdrop-blur-md transition-transform active:scale-95 active:bg-rose-600 active:text-white"
-            aria-label="Brake"
+            onTouchStart={(e) => {
+              e.stopPropagation();
+              updateState({ brake: true });
+            }}
+            onTouchEnd={() => updateState({ brake: false })}
+            onTouchCancel={() => updateState({ brake: false })}
+            className="flex h-20 w-16 -skew-x-6 flex-col items-center justify-center rounded-xl border border-rose-500/60 bg-slate-900/70 text-rose-400 shadow-lg backdrop-blur-md transition-transform active:scale-95 active:bg-rose-600 active:text-white select-none touch-none"
+            aria-label="Brake or Reverse"
           >
             <Octagon className="h-5 w-5 skew-x-6" />
             <span className="mt-1 skew-x-6 text-[9px] font-black uppercase tracking-wider">
@@ -376,13 +381,20 @@ export function TouchControls({
             onPointerUp={() => {
               if (!autoAccel) updateState({ throttle: false });
             }}
-            onPointerLeave={() => {
-              if (!autoAccel) updateState({ throttle: false });
-            }}
             onPointerCancel={() => {
               if (!autoAccel) updateState({ throttle: false });
             }}
-            className="flex h-24 w-16 -skew-x-6 flex-col items-center justify-center rounded-xl border border-emerald-400/70 bg-gradient-to-t from-emerald-700/90 to-emerald-500/85 text-white shadow-[0_0_20px_rgba(16,185,129,0.35)] backdrop-blur-md transition-transform active:scale-95"
+            onTouchStart={(e) => {
+              e.stopPropagation();
+              updateState({ throttle: true });
+            }}
+            onTouchEnd={() => {
+              if (!autoAccel) updateState({ throttle: false });
+            }}
+            onTouchCancel={() => {
+              if (!autoAccel) updateState({ throttle: false });
+            }}
+            className="flex h-24 w-16 -skew-x-6 flex-col items-center justify-center rounded-xl border border-emerald-400/70 bg-gradient-to-t from-emerald-700/80 to-emerald-500/75 text-white shadow-[0_0_20px_rgba(16,185,129,0.35)] backdrop-blur-md transition-transform active:scale-95 select-none touch-none"
             aria-label="Gas Pedal"
           >
             <Zap className="h-6 w-6 skew-x-6" />

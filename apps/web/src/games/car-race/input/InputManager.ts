@@ -152,9 +152,11 @@ export class InputManager {
       this.keys.has('KeyA') || this.keys.has('ArrowLeft');
     const kbRight =
       this.keys.has('KeyD') || this.keys.has('ArrowRight');
-    const kbBoost = this.keys.has('Space');
-    const kbDrift =
-      this.keys.has('ShiftLeft') || this.keys.has('ShiftRight');
+    const kbBoost =
+      this.keys.has('ShiftLeft') ||
+      this.keys.has('ShiftRight') ||
+      this.keys.has('KeyE');
+    const kbDrift = this.keys.has('Space');
 
     // Analog keyboard steering ramp: 0 -> full lock in ~0.25s (4.0/s), return in ~0.20s (5.0/s)
     const kbTarget = (kbRight ? 1 : 0) - (kbLeft ? 1 : 0);

@@ -284,6 +284,30 @@ export abstract class BaseRaceRoom extends Room<RaceState> {
       return;
     }
 
+    if (Array.isArray(payload)) {
+      const seq =
+        typeof payload[0] === 'number' && Number.isFinite(payload[0])
+          ? Math.max(0, Math.floor(payload[0]))
+          : runtime.latestInput.seq;
+      const flags =
+        typeof payload[2] === 'number' && Number.isFinite(payload[2])
+          ? Math.floor(payload[2])
+          : 0;
+      const rawSteer =
+        typeof payload[3] === 'number' && Number.isFinite(payload[3])
+          ? payload[3] / 1000
+          : 0;
+      runtime.latestInput = {
+        seq,
+        throttle: Boolean(flags & 1),
+        brake: Boolean(flags & 2),
+        steer: Math.max(-1, Math.min(1, rawSteer)),
+        boost: Boolean(flags & 4),
+        drift: Boolean(flags & 8)
+      };
+      return;
+    }
+
     if (typeof payload !== 'object' || payload === null) {
       return;
     }
