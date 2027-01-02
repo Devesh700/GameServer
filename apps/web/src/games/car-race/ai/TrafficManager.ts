@@ -14,6 +14,7 @@ export interface TrafficVehicle {
   angle: number;
   speed: number;
   targetSpeed: number;
+  routeIndex: number;
   waypointIndex: number;
   laneOffset: number; // positive = right-hand lane
   health: number;
@@ -61,13 +62,42 @@ function normalizeAngle(a: number): number {
 export class TrafficManager {
   readonly vehicles: TrafficVehicle[] = [];
   private track: TrackConfig;
+  private readonly routes: Vec2[][] = [];
   private readonly cellSize = 180;
   private readonly grid = new Map<number, TrafficVehicle[]>();
   private readonly cellPool: TrafficVehicle[][] = [];
 
-  constructor(track: TrackConfig, count = 30) {
+  constructor(track: TrackConfig, count = 12) {
     this.track = track;
+    this.buildRoutes();
     this.spawnInitial(count);
+  }
+
+  private buildRoutes(): void {
+    this.routes.push(this.track.waypoints);
+    const isCity =
+      this.track.mapId === 'city-circuit' ||
+      this.track.mapId === 'metro-open-world';
+    if (!isCity) return;
+
+    const w = this.track.worldWidth;
+    const h = this.track.worldHeight;
+    const isMetro = this.track.mapId === 'metro-open-world' || w >= 4000;
+    const xs = isMetro ? [1200, 2400, 3600] : [780, 1520];
+    const zs = isMetro ? [1200, 2400, 3600] : [680, 1180];
+
+    for (const ax of xs) {
+      this.routes.push([
+        { x: ax, y: 180 },
+        { x: ax, y: h - 180 }
+      ]);
+    }
+    for (const az of zs) {
+      this.routes.push([
+        { x: 180, y: az },
+        { x: w - 180, y: az }
+      ]);
+    }
   }
 
   private hashCell(cx: number, cy: number): number {
@@ -133,34 +163,37 @@ export class TrafficManager {
   }
 
   private spawnInitial(count: number): void {
-    const wps = this.track.waypoints;
-    if (wps.length < 2) return;
+    if (this.routes.length === 0 || this.routes[0].length < 2) return;
 
     for (let i = 0; i < count; i++) {
-      const wpIdx =
-        Math.floor(((i + 1) / (count + 1)) * wps.length) % wps.length;
+      const routeIndex = i % this.routes.length;
+      const wps = this.routes[routeIndex];
+      const tSlot = ((Math.floor(i / this.routes.length) + 0.5) / Math.max(2, Math.ceil(count / this.routes.length)));
+      const wpIdx = Math.floor(tSlot * wps.length) % wps.length;
       const wp = wps[wpIdx];
       const nextWp = wps[(wpIdx + 1) % wps.length];
       const angle = Math.atan2(nextWp.y - wp.y, nextWp.x - wp.x);
 
-      // Keep civilian traffic on the right-hand lane (+24 or +44 px from centerline)
-      const laneOffset = i % 2 === 0 ? 24 : 44;
+      // Spread across opposite lanes (-28 / +28 / +46) so roads aren't single-file
+      const laneOffset = i % 3 === 0 ? -28 : i % 2 === 0 ? 26 : 44;
       const rx = -Math.sin(angle);
       const ry = Math.cos(angle);
-      const targetSpeed = 125 + (i % 3) * 20;
+      const targetSpeed = 120 + (i % 3) * 20;
+      const frac = routeIndex > 0 ? (tSlot * 0.75 + 0.1) : 0;
 
       this.vehicles.push({
         id: `traffic-${i + 1}`,
         carId: CAR_CLASSES[i % CAR_CLASSES.length],
         displayName: TRAFFIC_NAMES[i % TRAFFIC_NAMES.length],
         color: TRAFFIC_COLORS[i % TRAFFIC_COLORS.length],
-        x: wp.x + rx * laneOffset,
-        y: wp.y + ry * laneOffset,
+        x: wp.x + (nextWp.x - wp.x) * frac + rx * laneOffset,
+        y: wp.y + (nextWp.y - wp.y) * frac + ry * laneOffset,
         vx: Math.cos(angle) * targetSpeed,
         vy: Math.sin(angle) * targetSpeed,
         angle,
         speed: targetSpeed,
         targetSpeed,
+        routeIndex,
         waypointIndex: (wpIdx + 1) % wps.length,
         laneOffset,
         health: 100,
@@ -202,8 +235,9 @@ export class TrafficManager {
           onWreckSmoke?.(car.x, car.y);
         }
         if (car.wreckTimer <= 0) {
-          const wp = wps[car.waypointIndex % wps.length];
-          const nextWp = wps[(car.waypointIndex + 1) % wps.length];
+          const routeWps = this.routes[car.routeIndex] ?? wps;
+          const wp = routeWps[car.waypointIndex % routeWps.length];
+          const nextWp = routeWps[(car.waypointIndex + 1) % routeWps.length];
           const ang = Math.atan2(nextWp.y - wp.y, nextWp.x - wp.x);
           car.angle = ang;
           car.x = wp.x - Math.sin(ang) * car.laneOffset;
@@ -217,8 +251,9 @@ export class TrafficManager {
         continue;
       }
 
-      const wp = wps[car.waypointIndex % wps.length];
-      const nextWp = wps[(car.waypointIndex + 1) % wps.length];
+      const routeWps = this.routes[car.routeIndex] ?? wps;
+      const wp = routeWps[car.waypointIndex % routeWps.length];
+      const nextWp = routeWps[(car.waypointIndex + 1) % routeWps.length];
       const segAngle = Math.atan2(nextWp.y - wp.y, nextWp.x - wp.x);
       const tx = wp.x - Math.sin(segAngle) * car.laneOffset;
       const ty = wp.y + Math.cos(segAngle) * car.laneOffset;
@@ -226,7 +261,7 @@ export class TrafficManager {
       const dx = tx - car.x;
       const dy = ty - car.y;
       if (dx * dx + dy * dy < 115 * 115) {
-        car.waypointIndex = (car.waypointIndex + 1) % wps.length;
+        car.waypointIndex = (car.waypointIndex + 1) % routeWps.length;
       }
 
       const targetAngle = Math.atan2(dy, dx);

@@ -28,7 +28,7 @@ export interface CarRaceHudState {
   position: number;
   totalRacers: number;
   speed: number;
-  gear?: number;
+  gear?: number | 'R';
   boostFuel: number;
   phase: RoomPhase;
   countdown: number;

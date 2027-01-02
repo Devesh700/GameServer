@@ -139,10 +139,11 @@ function getSharedMaterials() {
     }),
     cone: new THREE.MeshStandardMaterial({
       color: 0x000000,
-      emissive: 0xe0f2fe,
+      emissive: 0xdbeafe,
       emissiveMap: getHeadlightConeTexture(),
-      emissiveIntensity: 0.95,
+      emissiveIntensity: 0.24,
       transparent: true,
+      opacity: 0.16,
       blending: THREE.AdditiveBlending,
       depthWrite: false
     })
@@ -175,18 +176,12 @@ function getHeadlightConeTexture(): THREE.CanvasTexture {
   canvas.height = 128;
   const ctx = canvas.getContext('2d');
   if (ctx) {
-    const grad = ctx.createLinearGradient(0, 64, 128, 64);
-    grad.addColorStop(0, 'rgba(226, 240, 255, 0.45)');
-    grad.addColorStop(0.45, 'rgba(226, 240, 255, 0.14)');
-    grad.addColorStop(1, 'rgba(226, 240, 255, 0)');
+    const grad = ctx.createRadialGradient(10, 64, 4, 54, 64, 72);
+    grad.addColorStop(0, 'rgba(219, 234, 254, 0.35)');
+    grad.addColorStop(0.5, 'rgba(219, 234, 254, 0.10)');
+    grad.addColorStop(1, 'rgba(219, 234, 254, 0)');
     ctx.fillStyle = grad;
-    ctx.beginPath();
-    ctx.moveTo(0, 50);
-    ctx.lineTo(128, 6);
-    ctx.lineTo(128, 122);
-    ctx.lineTo(0, 78);
-    ctx.closePath();
-    ctx.fill();
+    ctx.fillRect(0, 0, 128, 128);
   }
   cachedConeTex = new THREE.CanvasTexture(canvas);
   return cachedConeTex;

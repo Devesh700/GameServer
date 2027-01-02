@@ -74,7 +74,7 @@ interface HudSnapshot {
   position: number;
   totalRacers: number;
   speed: number;
-  gear?: number;
+  gear?: number | 'R';
   boostFuel: number;
   phase: RoomPhase;
   countdown: number;
@@ -427,6 +427,14 @@ function GameRoomContent() {
       const callbacks = {
         onHudUpdate: (nextHud: HudSnapshot) => {
           setHud(nextHud);
+          const actualQ = nextHud.debugStats?.quality as GraphicsQuality | undefined;
+          if (actualQ) {
+            setGameSettings((prev) =>
+              prev.graphicsQuality === actualQ
+                ? prev
+                : { ...prev, graphicsQuality: actualQ }
+            );
+          }
           if (
             nextHud.isBusted &&
             !scoreSavedRef.current &&
@@ -1020,7 +1028,7 @@ function GameRoomContent() {
 
             {/* Driving Assists & Sensitivity Panel */}
             {slug === 'car-race' && showSettings && (
-              <div className="absolute right-3 top-14 z-30 w-72 rounded-2xl border border-slate-700/80 bg-slate-950/95 p-4 text-xs text-slate-200 shadow-2xl backdrop-blur-xl">
+              <div className="absolute right-3 top-14 z-30 max-h-[calc(100vh-5rem)] w-72 overflow-y-auto rounded-2xl border border-slate-700/80 bg-slate-950/95 p-4 text-xs text-slate-200 shadow-2xl backdrop-blur-xl">
                 <div className="mb-3 flex items-center justify-between">
                   <span className="font-black uppercase tracking-wider text-cyan-300">
                     Driving Assists
@@ -1459,8 +1467,8 @@ function GameRoomContent() {
           <div className="pointer-events-none absolute inset-x-0 bottom-3 z-10 hidden justify-center md:flex">
             <div className="rounded-full border border-slate-800/80 bg-slate-950/70 px-4 py-1 text-[11px] font-medium text-slate-400 backdrop-blur-md">
               <span className="text-slate-200">WASD / Arrows</span> Drive •{' '}
-              <span className="text-slate-200">Space</span> Boost •{' '}
-              <span className="text-cyan-300">Brake + Steer</span> Drift •{' '}
+              <span className="text-slate-200">Shift</span> Boost •{' '}
+              <span className="text-cyan-300">Space / Brake+Steer</span> Drift •{' '}
               <span className="text-amber-300">C</span> Camera •{' '}
               <span className="text-slate-200">Drag</span> Orbit
             </div>

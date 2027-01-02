@@ -91,16 +91,16 @@ export function getMapAtmosphere(
   }
   if (weather === 'rain') {
     return {
-      skyTop: new THREE.Color(0x18212d),
-      skyHorizon: new THREE.Color(0x475569),
-      fogColor: 0x3e4c5e,
-      fogNear: 380,
-      fogFar: 1650,
-      sunColor: 0x94a3b8,
-      sunIntensity: 1.05,
-      hemiSky: 0x64748b,
-      hemiGround: 0x1e2530,
-      lampIntensity: 2.2
+      skyTop: new THREE.Color(0x16202c),
+      skyHorizon: new THREE.Color(0x3a4859),
+      fogColor: 0x2d3a4b,
+      fogNear: 760,
+      fogFar: 2650,
+      sunColor: 0xa5b4c8,
+      sunIntensity: 1.25,
+      hemiSky: 0x7b8fa8,
+      hemiGround: 0x2a323d,
+      lampIntensity: 2.4
     };
   }
 
@@ -497,19 +497,20 @@ export function buildTrack3D(
   const rainUniforms = { uTime: { value: 0 } };
 
   // 1. Base Ground Plane
+  const isCityMap = mapId === 'city-circuit' || mapId === 'metro-open-world';
   const groundColor =
     mapId === 'coastal-highway'
       ? 0x6e6656
       : mapId === 'alpine-pass'
         ? 0x253124
-        : 0x242a26;
+        : 0x2e3540;
 
   const groundGeo = new THREE.PlaneGeometry(worldWidth + 2800, worldHeight + 2800);
   const groundMat = new THREE.MeshStandardMaterial({
     color: groundColor,
-    map: mapId === 'coastal-highway' ? null : grassMap,
-    roughness: 0.94,
-    metalness: 0.02
+    map: mapId === 'coastal-highway' || isCityMap ? null : grassMap,
+    roughness: isCityMap ? 0.88 : 0.94,
+    metalness: isCityMap ? 0.08 : 0.02
   });
   const ground = new THREE.Mesh(groundGeo, groundMat);
   ground.rotation.x = -Math.PI / 2;
@@ -1154,7 +1155,7 @@ export function buildTrack3D(
         }
       }
     } else {
-      const buildingCount = 18;
+      const buildingCount = 34;
       const glassInst = new THREE.InstancedMesh(
         new THREE.BoxGeometry(1, 1, 1),
         buildingMat,
@@ -1162,12 +1163,18 @@ export function buildTrack3D(
       );
       for (let i = 0; i < buildingCount; i++) {
         const a = (i / buildingCount) * Math.PI * 2;
-        const dist = 1240 + (i % 3) * 190;
+        const dist = i % 2 === 0 ? 1160 + (i % 3) * 160 : 540 + (i % 3) * 110;
         const bx = worldWidth / 2 + Math.cos(a) * dist;
         const bz = worldHeight / 2 + Math.sin(a) * dist;
+        if (isNearRoad(bx, bz, waypoints, roadWidth * 0.9)) {
+          dummy.scale.set(0, 0, 0);
+          dummy.updateMatrix();
+          glassInst.setMatrixAt(i, dummy.matrix);
+          continue;
+        }
         const bw = 95 + (i % 4) * 35;
         const bd = 95 + ((i + 2) % 4) * 30;
-        const bh = 210 + (i % 5) * 95;
+        const bh = 180 + (i % 5) * 90;
 
         dummy.position.set(bx, bh / 2, bz);
         dummy.rotation.set(0, 0, 0);
@@ -1177,6 +1184,80 @@ export function buildTrack3D(
       }
       glassInst.instanceMatrix.needsUpdate = true;
       group.add(glassInst);
+    }
+
+    // Broader Multi-Road City Avenue Grid (intersecting cross-streets & sidewalks)
+    const avenueMat = asphaltMat;
+    const sidewalkMat = new THREE.MeshStandardMaterial({
+      color: 0x475569,
+      roughness: 0.86,
+      metalness: 0.06
+    });
+    const avenueDashMat = new THREE.MeshStandardMaterial({
+      color: 0xcbd5e1,
+      roughness: 0.78
+    });
+    const avenueXs = isMetroOpen
+      ? [1200, 2400, 3600]
+      : [780, 1520];
+    const avenueZs = isMetroOpen
+      ? [1200, 2400, 3600]
+      : [680, 1180];
+
+    for (const ax of avenueXs) {
+      const roadStrip = new THREE.Mesh(
+        new THREE.PlaneGeometry(115, worldHeight - 160),
+        avenueMat
+      );
+      roadStrip.rotation.x = -Math.PI / 2;
+      roadStrip.position.set(ax, 0.035, worldHeight / 2);
+      roadStrip.receiveShadow = true;
+      group.add(roadStrip);
+
+      const walk = new THREE.Mesh(
+        new THREE.PlaneGeometry(142, worldHeight - 160),
+        sidewalkMat
+      );
+      walk.rotation.x = -Math.PI / 2;
+      walk.position.set(ax, 0.02, worldHeight / 2);
+      walk.receiveShadow = true;
+      group.add(walk);
+
+      const centerLine = new THREE.Mesh(
+        new THREE.PlaneGeometry(2.4, worldHeight - 220),
+        avenueDashMat
+      );
+      centerLine.rotation.x = -Math.PI / 2;
+      centerLine.position.set(ax, 0.045, worldHeight / 2);
+      group.add(centerLine);
+    }
+
+    for (const az of avenueZs) {
+      const roadStrip = new THREE.Mesh(
+        new THREE.PlaneGeometry(worldWidth - 160, 115),
+        avenueMat
+      );
+      roadStrip.rotation.x = -Math.PI / 2;
+      roadStrip.position.set(worldWidth / 2, 0.038, az);
+      roadStrip.receiveShadow = true;
+      group.add(roadStrip);
+
+      const walk = new THREE.Mesh(
+        new THREE.PlaneGeometry(worldWidth - 160, 142),
+        sidewalkMat
+      );
+      walk.rotation.x = -Math.PI / 2;
+      walk.position.set(worldWidth / 2, 0.022, az);
+      walk.receiveShadow = true;
+      group.add(walk);
+
+      const centerLine = new THREE.Mesh(
+        new THREE.PlaneGeometry(worldWidth - 220, 2.4),
+        avenueDashMat
+      );
+      centerLine.rotation.x = -Math.PI / 2;
+      centerLine.position.set(worldWidth / 2, 0.048, az);
+      group.add(centerLine);
     }
 
     // Intersections with Zebra Crosswalks & Animated Traffic Lights

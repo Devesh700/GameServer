@@ -547,19 +547,19 @@ export class CarRaceGame {
     this.speedLines = sl.lines;
     this.speedLinesMat = sl.material;
 
-    const rainCount = 260;
+    const rainCount = 320;
     this.rainPositions = new Float32Array(rainCount * 6);
     for (let i = 0; i < rainCount; i++) {
-      const rx = (Math.random() - 0.5) * 180;
-      const ry = (Math.random() - 0.5) * 90;
-      const rz = -10 - Math.random() * 140;
+      const rx = (Math.random() - 0.5) * 260;
+      const ry = (Math.random() - 0.5) * 140;
+      const rz = -8 - Math.random() * 210;
       const idx = i * 6;
       this.rainPositions[idx] = rx;
       this.rainPositions[idx + 1] = ry;
       this.rainPositions[idx + 2] = rz;
-      this.rainPositions[idx + 3] = rx - 0.8;
-      this.rainPositions[idx + 4] = ry - 6.5;
-      this.rainPositions[idx + 5] = rz + 2.2;
+      this.rainPositions[idx + 3] = rx - 1.1;
+      this.rainPositions[idx + 4] = ry - 8.5;
+      this.rainPositions[idx + 5] = rz + 2.4;
     }
     const rainGeo = new THREE.BufferGeometry();
     rainGeo.setAttribute(
@@ -931,7 +931,9 @@ export class CarRaceGame {
     this.spawnVisual(localSnap, true);
     this.initLocalPrediction(localSnap);
 
-    this.trafficManager = new TrafficManager(this.track, 30);
+    const trafficCount =
+      this.mapId === 'metro-open-world' || this.track.worldWidth >= 4000 ? 18 : 12;
+    this.trafficManager = new TrafficManager(this.track, trafficCount);
     for (const car of this.trafficManager.vehicles) {
       const snap: ServerVehicleSnapshot = {
         sessionId: car.id,
@@ -1149,7 +1151,7 @@ export class CarRaceGame {
           const errX = snap.x - matchedHist.x;
           const errY = snap.y - matchedHist.y;
           const errDist = Math.hypot(errX, errY);
-          if (errDist > 420) {
+          if (errDist > 850) {
             this.initLocalPrediction(snap);
           } else if (errDist > 16) {
             this.reconcileOffsetX = errX;
@@ -1277,6 +1279,20 @@ export class CarRaceGame {
   }
 
   private isOnTrack(x: number, y: number): boolean {
+    if (this.mapId === 'city-circuit' || this.mapId === 'metro-open-world') {
+      const isMetro =
+        this.mapId === 'metro-open-world' || this.track.worldWidth >= 4000;
+      const xs = isMetro ? [1200, 2400, 3600] : [780, 1520];
+      const zs = isMetro ? [1200, 2400, 3600] : [680, 1180];
+      const halfAve = 64;
+      for (const ax of xs) {
+        if (Math.abs(x - ax) <= halfAve) return true;
+      }
+      for (const az of zs) {
+        if (Math.abs(y - az) <= halfAve) return true;
+      }
+    }
+
     const waypoints = this.track.waypoints;
     if (waypoints.length < 2) return true;
 
@@ -1817,9 +1833,8 @@ export class CarRaceGame {
         targetPitch = this.localPred.pitchRad;
         targetRoll = this.localPred.rollRad;
 
-        // Hide local nameplate/body appropriately in bumper/hood cameras
-        visual.mesh.nameplate.visible =
-          this.cameraMode !== 'hood' && this.cameraMode !== 'bumper';
+        // Always hide local nameplate so it never blocks the car or road
+        visual.mesh.nameplate.visible = false;
         visual.mesh.bodyPivot.visible = this.cameraMode !== 'bumper';
       } else {
         const buf = this.remoteBuffers.get(id);
@@ -2262,10 +2277,10 @@ export class CarRaceGame {
       this.smoothedFps = lerp(this.smoothedFps, 1000 / Math.max(1, deltaMs), 0.12);
     }
 
-    // Auto-downscale graphics quality if FPS stays below 40 for 3.5s
-    if (rawDt > 0.025 && this.settings.graphicsQuality !== 'low') {
+    // Auto-downscale graphics quality only if FPS stays below 28 for 4.0s
+    if (rawDt > 0.036 && this.settings.graphicsQuality !== 'low') {
       this.lowFpsTimer += rawDt;
-      if (this.lowFpsTimer >= 3.5) {
+      if (this.lowFpsTimer >= 4.0) {
         this.lowFpsTimer = 0;
         const nextQ =
           this.settings.graphicsQuality === 'high' ? 'medium' : 'low';
@@ -2395,7 +2410,7 @@ export class CarRaceGame {
         : Math.max(0, (Math.abs(this.localPred.slipAngleRad) - 0.14) * 2.2);
     this.soundEngine.update(
       speedRatio,
-      gear,
+      typeof gear === 'number' ? gear : 1,
       input.throttle,
       this.localPred.isBoosting,
       slipSound,

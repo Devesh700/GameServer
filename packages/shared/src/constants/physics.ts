@@ -93,7 +93,8 @@ export function speedToKmh(speed: number, slug: GameSlug): number {
   return Math.round((Math.abs(speed) / maxSpeed) * topKmh);
 }
 
-export function getGear(speed: number, maxSpeed: number): number {
+export function getGear(speed: number, maxSpeed: number): number | 'R' {
+  if (speed < -5) return 'R';
   const ratio = Math.min(1, Math.abs(speed) / Math.max(1, maxSpeed));
   if (ratio < 0.16) return 1;
   if (ratio < 0.34) return 2;
